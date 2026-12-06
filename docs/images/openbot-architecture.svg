@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600" fill="none">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10V0Z" fill="#71766B"/>
+    </marker>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#30322C" flood-opacity=".07"/>
+    </filter>
+    <style>
+      .title { font: 600 28px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #2C2E28; }
+      .subtitle { font: 400 14px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #73766C; }
+      .card-title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #30322C; }
+      .card-copy { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #75796F; }
+      .label { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; fill: #61665B; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="600" rx="28" fill="#F7F6F2"/>
+  <rect x="24" y="24" width="1152" height="552" rx="22" fill="#FCFBF8" stroke="#E5E3DC"/>
+
+  <circle cx="70" cy="65" r="7" fill="#5C7143"/>
+  <text x="88" y="72" class="title">OpenBot 运行架构</text>
+  <text x="88" y="100" class="subtitle">每个 Bot 有自己的角色、记忆、会话和本地工作目录</text>
+  <text x="1094" y="72" text-anchor="end" class="label">LOCAL-FIRST AGENT WORKSPACE</text>
+
+  <g filter="url(#shadow)">
+    <rect x="52" y="164" width="140" height="92" rx="16" fill="#EEF0E9" stroke="#D9DDD2"/>
+    <rect x="240" y="146" width="212" height="128" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+    <rect x="500" y="146" width="212" height="128" rx="18" fill="#F4F6EF" stroke="#CED5C2"/>
+    <rect x="760" y="146" width="212" height="128" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+    <rect x="1020" y="164" width="128" height="92" rx="16" fill="#F4F1E9" stroke="#DED8CA"/>
+  </g>
+
+  <text x="122" y="198" text-anchor="middle" class="card-title">你</text>
+  <text x="122" y="220" text-anchor="middle" class="card-copy">提出任务与决策</text>
+
+  <circle cx="272" cy="180" r="10" fill="#E7ECDD"/>
+  <path d="M267 180L270.5 183.5L277 177" stroke="#52643B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="290" y="185" class="card-title">React 工作区</text>
+  <text x="264" y="214" class="card-copy">对话 · 过程 · 追问 · 文件</text>
+  <text x="264" y="236" class="card-copy">Bot 与会话管理</text>
+
+  <circle cx="532" cy="180" r="10" fill="#E7ECDD"/>
+  <path d="M528 176H536M528 180H534M528 184H532" stroke="#52643B" stroke-width="1.6" stroke-linecap="round"/>
+  <text x="550" y="185" class="card-title">Spring Boot API</text>
+  <text x="524" y="214" class="card-copy">会话编排 · 权限校验</text>
+  <text x="524" y="236" class="card-copy">SSE 事件流 · 本地持久化</text>
+
+  <circle cx="792" cy="180" r="10" fill="#E7ECDD"/>
+  <path d="M788 184L791 175L796 184" stroke="#52643B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="810" y="185" class="card-title">Codex Agent</text>
+  <text x="784" y="214" class="card-copy">任务执行 · 工具调用</text>
+  <text x="784" y="236" class="card-copy">追问与审批恢复</text>
+
+  <text x="1084" y="202" text-anchor="middle" class="card-title">AI 引擎</text>
+  <text x="1084" y="224" text-anchor="middle" class="card-copy">按配置连接</text>
+
+  <path d="M192 210H232" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M452 210H492" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M712 210H752" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M972 210H1012" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <path d="M346 274V346" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M606 274V346" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M866 274V346" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <path d="M1084 256V346" stroke="#71766B" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="240" y="354" width="212" height="112" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+    <rect x="500" y="354" width="212" height="112" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+    <rect x="760" y="354" width="212" height="112" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+    <rect x="1020" y="354" width="128" height="112" rx="18" fill="#FFFFFF" stroke="#DEDDD6"/>
+  </g>
+
+  <text x="264" y="386" class="card-title">SQLite</text>
+  <text x="264" y="410" class="card-copy">Bot · 会话 · 消息 · 事件</text>
+  <text x="264" y="430" class="card-copy">~/.openbot/openbot.db</text>
+
+  <text x="524" y="386" class="card-title">工作目录</text>
+  <text x="524" y="410" class="card-copy">每个会话独立路径</text>
+  <text x="524" y="430" class="card-copy">文件读写与产物交付</text>
+
+  <text x="784" y="386" class="card-title">受控工具层</text>
+  <text x="784" y="410" class="card-copy">文件系统 · Shell · MCP</text>
+  <text x="784" y="430" class="card-copy">按回合隔离与审批</text>
+
+  <text x="1084" y="386" text-anchor="middle" class="card-title">连接器</text>
+  <text x="1084" y="410" text-anchor="middle" class="card-copy">GitHub · Gmail</text>
+  <text x="1084" y="430" text-anchor="middle" class="card-copy">Composio</text>
+
+  <path d="M72 514H1128" stroke="#E4E2DB" stroke-dasharray="4 6"/>
+  <circle cx="88" cy="542" r="4" fill="#5C7143"/>
+  <text x="102" y="546" class="subtitle">对话、记忆和任务文件默认保存在本机；只有任务上下文会发送给你配置的 AI 引擎或连接器。</text>
+  <text x="1128" y="546" text-anchor="end" class="label">OPENBOT · ARCHITECTURE</text>
+</svg>

@@ -1,0 +1,543 @@
+package com.openbot.chat.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.openbot.ai.dto.AiModelDto;
+import com.openbot.ai.dto.AiProviderDto;
+import com.openbot.ai.dto.AiProviderListDto;
+import com.openbot.ai.service.AiCliRunner;
+import com.openbot.ai.service.AiProviderService;
+import com.openbot.bot.controller.BotMemoryController;
+import com.openbot.bot.controller.BotMemoryMcpController;
+import com.openbot.bot.domain.BotRecord;
+import com.openbot.bot.repository.BotMemoryStore;
+import com.openbot.bot.service.BotMemoryTool;
+import com.openbot.bot.service.BotService;
+import com.openbot.chat.controller.ChatController;
+import com.openbot.chat.controller.ConversationController;
+import com.openbot.chat.domain.AgentEventRecord;
+import com.openbot.chat.domain.AgentTurnRecord;
+import com.openbot.chat.domain.ChatMessageRecord;
+import com.openbot.chat.dto.ChatThreadDto;
+import com.openbot.chat.repository.AgentTurnRepository;
+import com.openbot.chat.repository.ChatRepository;
+import com.openbot.chat.runtime.AgentTurnRunner;
+import com.openbot.chat.runtime.CodexAgentTurnRunner;
+import com.openbot.chat.runtime.CodexWorkspacePolicy;
+import com.openbot.common.http.ApiValidationExceptionHandler;
+import com.openbot.connect.runtime.ConnectedAppsRuntimeService;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+class AgentTurnServiceTest {
+
+    @TempDir
+    Path temp;
+
+    @Test
+    void persistsAStreamedTurnAndItsVisibleActivity() {
+        String database = temp.resolve("openbot.db").toString();
+        BotService bots = mock(BotService.class);
+        AiProviderService providers = mock(AiProviderService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "测试 Bot", "帮助测试", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots,
+                providers,
+                chats,
+                turns,
+                new AgentEventBroker(),
+                runner,
+                mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                temp.resolve("workspaces").toString()
+        );
+
+        ChatService conversations = new ChatService(bots, chats, turns);
+        String threadId = conversations.threads("bot-1", true).getFirst().getThread().getId();
+        AgentTurnRecord started = service.start("bot-1", threadId, "检查项目");
+        assertThat(started.getError()).describedAs("turn failure").isNull();
+        assertThat(started.getStatus()).isEqualTo("running");
+        runner.observer.sessionStarted("codex-session");
+        runner.observer.toolStarted("tool-1", "读取文件", "src/App.tsx", java.util.Map.of());
+        runner.observer.toolCompleted("tool-1", true, java.util.Map.of("ok", true));
+        runner.observer.assistantDelta("项目");
+        runner.observer.assistantDelta("正常");
+        runner.observer.assistantCompleted("项目正常");
+        runner.observer.completed();
+
+        ChatThreadDto thread = conversations.thread("bot-1", threadId);
+        assertThat(thread.getThread().getNativeSessionId()).isEqualTo("codex-session");
+        assertThat(thread.getMessages()).extracting(message -> message.getText())
+                .containsExactly("检查项目", "项目正常");
+        assertThat(thread.getActiveTurn()).isNull();
+        assertThat(thread.getEvents()).extracting(event -> event.getType())
+                .contains("tool.started", "tool.completed", "turn.completed");
+    }
+
+    @Test
+    void ignoresEventsThatArriveAfterCancel() {
+        String database = temp.resolve("cancelled.db").toString();
+        BotService bots = mock(BotService.class);
+        AiProviderService providers = mock(AiProviderService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "测试 Bot", "帮助测试", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
+        CancellingRunner runner = new CancellingRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots,
+                providers,
+                chats,
+                turns,
+                new AgentEventBroker(),
+                runner,
+                mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                temp.resolve("cancel-workspaces").toString()
+        );
+
+        ChatService conversations = new ChatService(bots, chats, turns);
+        String threadId = conversations.threads("bot-1", true).getFirst().getThread().getId();
+        AgentTurnRecord started = service.start("bot-1", threadId, "停止这个任务");
+        AgentTurnRecord cancelled = service.cancel("bot-1", threadId, started.getId());
+
+        assertThat(cancelled.getStatus()).isEqualTo("cancelled");
+        assertThat(cancelled.getAnswerText()).isEmpty();
+        assertThat(conversations.thread("bot-1", threadId).getMessages())
+                .extracting(message -> message.getText())
+                .containsExactly("停止这个任务");
+    }
+
+    @Test
+    void uploadsCsvAndDownloadsTheReportFromTheOwningMessageAfterReload() throws Exception {
+        String database = temp.resolve("attachments.db").toString();
+        BotService bots = mock(BotService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "测试 Bot", "分析数据", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        AiProviderService providers = mock(AiProviderService.class);
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
+        AgentEventBroker events = new AgentEventBroker();
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots, providers, chats, turns, events, runner, mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                temp.resolve("workspaces").toString()
+        );
+        ChatService conversations = new ChatService(bots, chats, turns);
+        MockMvc http = MockMvcBuilders.standaloneSetup(
+                new ChatController(conversations, service, turns, events), new ConversationController(conversations)
+        ).setControllerAdvice(new ApiValidationExceptionHandler()).build();
+
+        String threadId = chats.createThread("bot-1", "Sales", null).getId();
+        String otherThreadId = chats.createThread("bot-1", "Other", null).getId();
+        String thread = "/api/bots/bot-1/threads/" + threadId;
+        byte[] csv = "sales\n10\n20\n".getBytes(StandardCharsets.UTF_8);
+        http.perform(multipart(thread + "/turns")
+                        .file(new MockMultipartFile("files", "../private.csv", "text/csv", csv)))
+                .andExpect(status().isBadRequest());
+        http.perform(multipart(thread + "/turns")
+                        .file(new MockMultipartFile("files", "sales.csv", "text/csv", csv))
+                        .param("text", "合计销售额并生成报告"))
+                .andExpect(status().isAccepted());
+
+        Path workspace = runner.request.workspace();
+        Path batch;
+        try (java.util.stream.Stream<Path> entries = Files.list(workspace)) {
+            batch = entries.findFirst().orElseThrow();
+        }
+        Path staged = batch.resolve("input/1-sales.csv");
+        assertThat(Files.readAllBytes(staged)).isEqualTo(csv);
+        assertThat(runner.request.prompt()).contains("合计销售额并生成报告",
+                workspace.relativize(staged).toString(), workspace.relativize(batch.resolve("output")).toString());
+
+        String report = "# 销售报告\n\n合计：30\n";
+        Path delivered = Files.writeString(batch.resolve("output/销售报告.md"), report);
+        Path outside = Files.writeString(temp.resolve("private.txt"), "不属于该会话");
+        Files.createSymbolicLink(batch.resolve("output/private.txt"), outside);
+        runner.observer.completed();
+        Files.delete(staged);
+        Files.delete(delivered);
+
+        http.perform(get(thread))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.messages.length()").value(2))
+                .andExpect(jsonPath("$.data.messages[0].attachments[0].name").value("sales.csv"))
+                .andExpect(jsonPath("$.data.messages[1].attachments.length()").value(1))
+                .andExpect(jsonPath("$.data.messages[1].attachments[0].name").value("销售报告.md"));
+        List<ChatMessageRecord> messages = chats.messages(threadId);
+        String upload = downloadPath(messages.getFirst());
+        String artifact = downloadPath(messages.getLast());
+        http.perform(get(thread + upload)).andExpect(status().isOk()).andExpect(content().bytes(csv));
+        http.perform(get(thread + artifact))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.containsString("filename*=UTF-8")))
+                .andExpect(content().bytes(report.getBytes(StandardCharsets.UTF_8)));
+        http.perform(get("/api/bots/bot-1/threads/" + otherThreadId + artifact))
+                .andExpect(status().isNotFound());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void answersReloadedQuestionAndDownloadsTheReport(boolean async) throws Exception {
+        String database = temp.resolve("questions.db").toString();
+        ObjectMapper json = new ObjectMapper();
+        BotService bots = mock(BotService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "销售分析", "分析数据", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        AiProviderService providers = mock(AiProviderService.class);
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, json);
+        AgentEventBroker events = new AgentEventBroker();
+        String threadId = chats.createThread("bot-1", "Sales", null).getId();
+        String otherThreadId = chats.createThread("bot-1", "Other", null).getId();
+        String thread = "/api/bots/bot-1/threads/" + threadId;
+        LinkedBlockingQueue<AgentEventRecord> queue = new LinkedBlockingQueue<>();
+        CodexWorkspacePolicy policy = new CodexWorkspacePolicy(
+                temp.resolve("workspace").toString(), temp.resolve("memory").toString(), database
+        );
+        CodexAgentTurnRunner runner = new CodexAgentTurnRunner(json, questionFixture().toString(), 2, policy, new AiCliRunner());
+
+        try (AgentEventBroker.Subscription subscription = events.subscribe(threadId, event -> {
+            if (List.of("question.requested", "turn.completed", "turn.failed").contains(event.getType())) {
+                queue.add(event);
+            }
+        })) {
+            AgentTurnService service = new AgentTurnService(
+                    bots, providers, chats, turns, events, runner, mock(ConnectedAppsRuntimeService.class),
+                    new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                    temp.resolve("workspace").toString()
+            );
+            ChatService conversations = new ChatService(bots, chats, turns);
+            MockMvc http = MockMvcBuilders.standaloneSetup(
+                    new ChatController(conversations, service, turns, events), new ConversationController(conversations)
+            ).setControllerAdvice(new ApiValidationExceptionHandler()).build();
+
+            byte[] csv = "order_amount,paid_amount\n10,8\n20,19\n".getBytes(StandardCharsets.UTF_8);
+            String prompt = async ? "异步追问，再生成报告" : "先确认金额口径，再生成报告";
+            http.perform(multipart(thread + "/turns")
+                            .file(new MockMultipartFile("files", "sales.csv", "text/csv", csv))
+                            .param("text", prompt))
+                    .andExpect(status().isAccepted());
+
+            AgentEventRecord question = queue.poll(5, TimeUnit.SECONDS);
+            assertThat(question).isNotNull();
+            assertThat(question.getType()).isEqualTo("question.requested");
+            String requestId = (String) question.getData().get("requestId");
+            String turnId = question.getTurnId();
+            assertThat(queue.poll(2200, TimeUnit.MILLISECONDS)).isNull();
+
+            http.perform(get(thread))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.activeTurn.id").value(turnId))
+                    .andExpect(jsonPath("$.data.events[0].type").value("question.requested"))
+                    .andExpect(jsonPath("$.data.events[0].data.questions[0].options[1].label").value("实收金额"))
+                    .andExpect(jsonPath("$.data.events[0].data.questions[1].allowCustom").value(true));
+
+            String answerPath = thread + "/turns/" + turnId + "/answer";
+            String amount = async ? "1" : "amount";
+            String title = async ? "2" : "title";
+            Map<String, String> selection = Map.of(amount, "实收金额", title, "销售报告");
+            String validAnswer = json.writeValueAsString(Map.of("requestId", requestId, "answers", selection));
+            String invalidAnswer = json.writeValueAsString(Map.of("requestId", requestId, "answers",
+                    Map.of(amount, "任意选项")));
+            http.perform(post("/api/bots/bot-1/threads/" + otherThreadId + "/turns/" + turnId + "/answer")
+                            .contentType(MediaType.APPLICATION_JSON).content(validAnswer))
+                    .andExpect(status().isNotFound());
+            http.perform(post(answerPath).contentType(MediaType.APPLICATION_JSON).content(invalidAnswer))
+                    .andExpect(status().isBadRequest());
+            http.perform(post(answerPath).contentType(MediaType.APPLICATION_JSON).content(validAnswer))
+                    .andExpect(status().isOk());
+
+            AgentEventRecord completed = queue.poll(5, TimeUnit.SECONDS);
+            assertThat(completed).isNotNull();
+            assertThat(completed.getType()).describedAs("turn output: %s", completed.getData()).isEqualTo("turn.completed");
+            assertThat(completed.getTurnId()).isEqualTo(turnId);
+            http.perform(post(answerPath).contentType(MediaType.APPLICATION_JSON).content(validAnswer))
+                    .andExpect(status().isConflict());
+            http.perform(get(thread))
+                    .andExpect(jsonPath("$.data.activeTurn").isEmpty())
+                    .andExpect(jsonPath("$.data.events[1].data.answers['" + amount + "']").value("实收金额"));
+            List<ChatMessageRecord> messages = chats.messages(threadId);
+            assertThat(messages).hasSize(2);
+            http.perform(get(thread + downloadPath(messages.getLast())))
+                    .andExpect(status().isOk())
+                    .andExpect(content().bytes("# 销售报告\n\n合计：27\n".getBytes(StandardCharsets.UTF_8)));
+
+            http.perform(multipart(thread + "/turns")
+                            .file(new MockMultipartFile("files", "sales.csv", "text/csv", csv))
+                            .param("text", prompt))
+                    .andExpect(status().isAccepted());
+            AgentEventRecord nextQuestion = queue.poll(5, TimeUnit.SECONDS);
+            assertThat(nextQuestion).isNotNull();
+            assertThat(nextQuestion.getType()).isEqualTo("question.requested");
+            String nextTurn = thread + "/turns/" + nextQuestion.getTurnId();
+            http.perform(post(nextTurn + "/cancel")).andExpect(status().isOk());
+            http.perform(post(nextTurn + "/answer").contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsString(Map.of("requestId", nextQuestion.getData().get("requestId"),
+                                    "answers", selection))))
+                    .andExpect(status().isConflict());
+            http.perform(get(thread))
+                    .andExpect(jsonPath("$.data.activeTurn").isEmpty())
+                    .andExpect(jsonPath("$.data.events[3].type").value("question.requested"))
+                    .andExpect(jsonPath("$.data.events[4].type").value("turn.cancelled"));
+        } finally {
+            runner.close();
+        }
+    }
+
+    @Test
+    void remembersViaMcpAcrossConversationsWithoutSharingWithOtherBots() throws Exception {
+        String database = temp.resolve("memory.db").toString();
+        String notesDirectory = temp.resolve("notes").toString();
+        ObjectMapper json = new ObjectMapper();
+        BotService bots = mock(BotService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "销售", "生成报告", "🤖", "#e7ebf7", "codex", "gpt-6.2-sol", 1, 1
+        ));
+        when(bots.get("bot-2")).thenReturn(new BotRecord(
+                "bot-2", "测试", "测试报告", "🤖", "#e7ebf7", "codex", "gpt-6.2-sol", 1, 1
+        ));
+        AiProviderService providers = mock(AiProviderService.class);
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, json);
+        BotMemoryStore memory = new BotMemoryStore(notesDirectory);
+        BotMemoryTool tool = new BotMemoryTool(memory, "8080");
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots, providers, chats, turns, new AgentEventBroker(), runner, mock(ConnectedAppsRuntimeService.class),
+                memory, tool, temp.resolve("workspaces").toString()
+        );
+        MockMvc http = MockMvcBuilders.standaloneSetup(
+                new BotMemoryController(bots, memory), new BotMemoryMcpController(tool)
+        ).setControllerAdvice(new ApiValidationExceptionHandler()).build();
+
+        String url = "/api/bots/bot-1/memory";
+        String originalRevision = memory.get("bot-1").getRevision();
+        String firstThread = chats.createThread("bot-1", "First", null).getId();
+        service.start("bot-1", firstThread, "请记住我的周报格式");
+        runner.observer.sessionStarted("sales-memory-session");
+        String mcp = URI.create(runner.request.memoryTool().getUrl()).getPath();
+        String write = json.writeValueAsString(Map.of("jsonrpc", "2.0", "id", 1, "method", "tools/call",
+                "params", Map.of("name", "memory_update", "arguments", Map.of(
+                        "note", "周报按实收金额统计。\napi_key: example-credential-value"))));
+        http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(write))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.isError").value(false));
+        runner.observer.assistantCompleted("已记住");
+        runner.observer.completed();
+
+        http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(write)).andExpect(status().isNotFound());
+        assertThat(new BotMemoryStore(notesDirectory).get("bot-1").getText())
+                .contains("周报按实收金额统计。", "[已隐藏凭据]").doesNotContain("example-credential-value");
+        http.perform(put(url).contentType(MediaType.APPLICATION_JSON).content(
+                        json.writeValueAsString(Map.of("text", "过期的编辑", "revision", originalRevision))))
+                .andExpect(status().isConflict());
+        http.perform(get("/api/bots/bot-2/memory")).andExpect(jsonPath("$.data.text").value(""));
+
+        String nextMessage = "周报默认按什么金额口径？";
+        service.start("bot-1", firstThread, nextMessage);
+        assertThat(runner.request.nativeSessionId()).isEqualTo("sales-memory-session");
+        assertThat(runner.request.memoryText()).contains("周报按实收金额统计。");
+        assertThat(chats.messages(firstThread).getLast().getText()).isEqualTo(nextMessage);
+        runner.observer.assistantCompleted("实收金额");
+        runner.observer.completed();
+
+        String secondThread = chats.createThread("bot-1", "Second", temp.resolve("project").toString()).getId();
+        service.start("bot-1", secondThread, "生成周报");
+        assertThat(runner.request.memoryText()).contains("周报按实收金额统计。");
+        String activeMcp = URI.create(runner.request.memoryTool().getUrl()).getPath();
+        http.perform(patch(url).contentType(MediaType.APPLICATION_JSON).content("{\"enabled\":false}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.enabled").value(false));
+        http.perform(post(activeMcp).contentType(MediaType.APPLICATION_JSON).content(write))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.result.isError").value(true));
+
+        String thirdThread = chats.createThread("bot-1", "Third", null).getId();
+        service.start("bot-1", thirdThread, "生成周报");
+        assertThat(runner.request.memoryText()).isEmpty();
+        assertThat(runner.request.memoryTool()).isNull();
+        assertThat(memory.get("bot-1").getText()).contains("周报按实收金额统计。");
+        http.perform(put(url).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(
+                        Map.of("text", "", "revision", memory.get("bot-1").getRevision()))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.text").value(""));
+        assertThat(temp.resolve("notes/bot-1/MEMORY.md")).doesNotExist();
+    }
+
+    private Path questionFixture() throws Exception {
+        Path cli = Files.writeString(temp.resolve("codex-questions"), """
+                #!/usr/bin/env python3
+                import csv
+                import json
+                import re
+                import sys
+                from pathlib import Path
+
+                if sys.argv[1:] == ["mcp", "list", "--json"]:
+                    print("[]")
+                    sys.exit(0)
+
+                assert 'features.default_mode_request_user_input=true' in sys.argv
+
+                def send(**message):
+                    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+                def finish(source, output, choice, title):
+                    column = {"订单金额": "order_amount", "实收金额": "paid_amount"}[choice]
+                    with open(source) as file:
+                        total = sum(int(row[column]) for row in csv.DictReader(file))
+                    (Path(output) / "report.md").write_text(f"# {title}\\n\\n合计：{total}\\n", encoding="utf-8")
+                    send(method="item/completed", params={"item": {"type": "agentMessage", "text": "报告已生成"}})
+                    send(method="turn/completed", params={"turn": {"status": "completed"}})
+
+                for line in sys.stdin:
+                    request = json.loads(line)
+                    method = request.get("method")
+                    rpc = request.get("id")
+                    params = request.get("params", {})
+                    if method == "initialize":
+                        send(id=rpc, result={})
+                    elif method == "config/read":
+                        send(id=rpc, result={"config": {"features": {
+                            "shell_tool": "features.shell_tool=false" not in sys.argv,
+                            "unified_exec": "features.unified_exec=false" not in sys.argv}}})
+                    elif method in ["thread/start", "thread/resume"]:
+                        send(id=rpc, result={"thread": {"id": "sales-thread"},
+                             "activePermissionProfile": {"id": params["permissions"]},
+                             "approvalPolicy": params["approvalPolicy"]})
+                    elif method == "turn/start":
+                        prompt = params["input"][0]["text"]
+                        assert params["threadId"] == "sales-thread"
+                        if prompt.startswith("The user answered"):
+                            answers = json.loads(prompt.splitlines()[-1])
+                            send(id=rpc, result={"turn": {"id": "sales-continuation"}})
+                            finish(source, output, answers[0]["answer"], answers[1]["answer"])
+                            continue
+                        source = re.search(r'<attached-file path="([^"]+)"', prompt).group(1)
+                        output = re.search(r'into ([^ ]+/output)', prompt).group(1)
+                        send(id=rpc, result={"turn": {"id": "sales-turn"}})
+                        if prompt.split("User request:", 1)[-1].lstrip().startswith("异步追问"):
+                            send(method="item/completed", params={"item": {
+                                "type": "agentMessage", "text": "请选择卡片里的金额类型。",
+                                "delivery": "async", "questions": [
+                                    {"title": "按哪列金额统计？", "options": ["订单金额", "实收金额"]},
+                                    {"title": "报告用什么标题？", "options": None}]}})
+                            send(method="turn/completed", params={"turn": {"status": "completed"}})
+                            continue
+                        send(id="sales-question", method="item/tool/requestUserInput", params={
+                            "threadId": "sales-thread", "turnId": "sales-turn", "itemId": "question-1",
+                            "isBlocking": True, "questions": [
+                                {"id": "amount", "header": "金额口径", "question": "按哪列金额统计？",
+                                 "options": [{"label": "订单金额", "description": "订单原始金额"},
+                                             {"label": "实收金额", "description": "实际支付金额"}]},
+                                {"id": "title", "header": "标题", "question": "报告用什么标题？"}]})
+                    elif rpc == "sales-question":
+                        answers = request["result"]["answers"]
+                        finish(source, output, answers["amount"]["answers"][0], answers["title"]["answers"][0])
+                    elif method == "turn/interrupt":
+                        send(id=rpc, result={})
+                """);
+        assertThat(cli.toFile().setExecutable(true)).isTrue();
+        return cli;
+    }
+
+    private String downloadPath(ChatMessageRecord message) {
+        return "/messages/" + message.getId() + "/attachments/" + message.getAttachments().getFirst().getId();
+    }
+
+    private AiProviderListDto providerList() {
+        AiProviderDto codex = new AiProviderDto(
+                "codex", "Codex", true, true, "ready", "0.173.0",
+                "已登录", null,
+                List.of(new AiModelDto("gpt-6.2-sol", "GPT-6.2 Sol")),
+                "gpt-6.2-sol", "live", "device-code", false, true
+        );
+        return new AiProviderListDto(List.of(codex), Instant.now());
+    }
+
+    private static final class ImmediateRunner implements AgentTurnRunner {
+
+        private AgentTurnObserver observer;
+        private AgentTurnRequest request;
+
+        @Override
+        public AgentTurnHandle start(AgentTurnRequest request, AgentTurnObserver observer) {
+            this.observer = observer;
+            this.request = request;
+            return new AgentTurnHandle() {
+                @Override
+                public void approve(String requestId, boolean allow) {
+                }
+
+                @Override
+                public void cancel() {
+                }
+            };
+        }
+    }
+
+    private static final class CancellingRunner implements AgentTurnRunner {
+
+        private AgentTurnObserver observer;
+
+        @Override
+        public AgentTurnHandle start(AgentTurnRequest request, AgentTurnObserver observer) {
+            this.observer = observer;
+            return new AgentTurnHandle() {
+                @Override
+                public void approve(String requestId, boolean allow) {
+                }
+
+                @Override
+                public void cancel() {
+                    observer.assistantDelta("不应保存");
+                    observer.completed();
+                }
+            };
+        }
+    }
+}

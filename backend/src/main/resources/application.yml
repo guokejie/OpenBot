@@ -1,0 +1,33 @@
+spring:
+  application:
+    name: "openbot-backend"
+  servlet:
+    multipart:
+      max-file-size: 25MB
+      max-request-size: 26MB
+
+server:
+  port: 8080
+  servlet:
+    session:
+      cookie:
+        same-site: "lax"
+      tracking-modes: "cookie"
+
+openbot:
+  database-file: "${OPENBOT_DATABASE_FILE:${user.home}/.openbot/openbot.db}"
+  memory-root: "${OPENBOT_MEMORY_ROOT:${user.home}/.openbot/memory}"
+  workspace-root: "${OPENBOT_WORKSPACE_ROOT:${user.home}/.openbot/workspaces}"
+  ai:
+    codex-cli: "${OPENBOT_CODEX_CLI:codex}"
+    kimi-cli: "${OPENBOT_KIMI_CLI:kimi}"
+  chat:
+    timeout-seconds: "${OPENBOT_CHAT_TIMEOUT_SECONDS:180}"
+  composio:
+    api-key: "${COMPOSIO_API_KEY:}"
+    github-auth-config-id: "${COMPOSIO_GITHUB_AUTH_CONFIG_ID:}"
+    gmail-auth-config-id: "${COMPOSIO_GMAIL_AUTH_CONFIG_ID:}"
+  github:
+    oauth-client-id: "${GITHUB_OAUTH_CLIENT_ID:Ov23li4cfCAwuoD5afeP}"
+    oauth-scopes: "${GITHUB_OAUTH_SCOPES:repo read:user read:org}"
+    credentials-file: "${OPENBOT_GITHUB_CREDENTIALS_FILE:${user.home}/.openbot/github-credentials.enc}"

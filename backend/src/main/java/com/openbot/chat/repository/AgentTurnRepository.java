@@ -1,0 +1,350 @@
+package com.openbot.chat.repository;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.openbot.chat.domain.AgentEventRecord;
+import com.openbot.chat.domain.AgentTurnRecord;
+import com.openbot.chat.domain.ChatException;
+import com.openbot.chat.domain.ChatFile;
+import com.openbot.common.persistence.SqliteConnections;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class AgentTurnRepository {
+
+    private static final String ACTIVE_STATUSES = "('running')";
+    private static final TypeReference<Map<String, Object>> EVENT_DATA = new TypeReference<>() {
+    };
+    private static final String SCHEMA = """
+            CREATE TABLE IF NOT EXISTS agent_turns (
+              id TEXT PRIMARY KEY,
+              thread_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              native_session_id TEXT,
+              answer_text TEXT NOT NULL DEFAULT '',
+              error TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              turn_id TEXT NOT NULL,
+              thread_id TEXT NOT NULL,
+              type TEXT NOT NULL,
+              data TEXT NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS agent_events_thread_id
+              ON agent_events(thread_id, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS agent_turns_one_active
+              ON agent_turns(thread_id) WHERE status = 'running';
+            """;
+
+    private final String databaseUrl;
+    private final ObjectMapper json;
+
+    public AgentTurnRepository(
+            @Value("${openbot.database-file:${user.home}/.openbot/openbot.db}") String databaseFile,
+            ObjectMapper json
+    ) {
+        Path file = Path.of(databaseFile).toAbsolutePath().normalize();
+        try {
+            Path parent = file.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            this.databaseUrl = "jdbc:sqlite:" + file;
+            this.json = json;
+            SqliteConnections.enableWal(databaseUrl);
+            initialize();
+        } catch (Exception exception) {
+            throw new IllegalStateException("无法初始化 OpenBot Turn 数据库", exception);
+        }
+    }
+
+    public AgentTurnRecord create(String id, String threadId, String nativeSessionId, long now) {
+        return create(id, threadId, nativeSessionId, now, null, List.of());
+    }
+
+    public AgentTurnRecord create(
+            String id, String threadId, String nativeSessionId, long now, String message, List<ChatFile> files
+    ) {
+        AgentTurnRecord turn = new AgentTurnRecord(
+                id,
+                threadId,
+                "running",
+                nativeSessionId,
+                "",
+                null,
+                now,
+                now
+        );
+        try (Connection connection = open()) {
+            connection.setAutoCommit(false);
+            try {
+                insertTurn(connection, turn);
+                if (message != null) {
+                    ChatRepository.insertMessage(connection, threadId, "user", message, files);
+                }
+                connection.commit();
+                return turn;
+            } catch (SQLException | RuntimeException exception) {
+                connection.rollback();
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            if (active(threadId).isPresent()) {
+                throw new ChatException(ChatException.Reason.CONFLICT, "这个 Bot 正在回复上一条消息");
+            }
+            throw databaseFailure(exception);
+        }
+    }
+
+    private void insertTurn(Connection connection, AgentTurnRecord turn) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO agent_turns(id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+            statement.setString(1, turn.getId());
+            statement.setString(2, turn.getThreadId());
+            statement.setString(3, turn.getStatus());
+            statement.setString(4, turn.getNativeSessionId());
+            statement.setString(5, turn.getAnswerText());
+            statement.setString(6, turn.getError());
+            statement.setLong(7, turn.getCreatedAt());
+            statement.setLong(8, turn.getUpdatedAt());
+            statement.executeUpdate();
+        }
+    }
+
+    public Optional<AgentTurnRecord> active(String threadId) {
+        return findOne(
+                "SELECT id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at "
+                        + "FROM agent_turns WHERE thread_id = ? AND status = 'running'",
+                threadId
+        );
+    }
+
+    public Optional<AgentTurnRecord> find(String turnId) {
+        return findOne(
+                "SELECT id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at "
+                        + "FROM agent_turns WHERE id = ?",
+                turnId
+        );
+    }
+
+    public void updateSession(String turnId, String nativeSessionId) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "UPDATE agent_turns SET native_session_id = ?, updated_at = ? WHERE id = ?")) {
+            statement.setString(1, nativeSessionId);
+            statement.setLong(2, System.currentTimeMillis());
+            statement.setString(3, turnId);
+            statement.executeUpdate();
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public void appendAnswer(String turnId, String delta) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "UPDATE agent_turns SET answer_text = answer_text || ?, updated_at = ? WHERE id = ? AND status = 'running'")) {
+            statement.setString(1, delta);
+            statement.setLong(2, System.currentTimeMillis());
+            statement.setString(3, turnId);
+            statement.executeUpdate();
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public boolean settle(
+            AgentTurnRecord turn, String status, String error, String answer, List<ChatFile> files
+    ) {
+        String sql = """
+                UPDATE agent_turns
+                SET status = ?, error = ?, answer_text = COALESCE(?, answer_text), updated_at = ?
+                WHERE id = ? AND status = 'running'
+                """;
+        try (Connection connection = open()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, status);
+                statement.setString(2, error);
+                statement.setString(3, answer);
+                statement.setLong(4, System.currentTimeMillis());
+                statement.setString(5, turn.getId());
+                boolean changed = statement.executeUpdate() == 1;
+                if (changed && (answer != null && !answer.isBlank() || !files.isEmpty())) {
+                    ChatRepository.insertMessage(connection, turn.getThreadId(), "assistant", answer, files);
+                }
+                connection.commit();
+                return changed;
+            } catch (SQLException | RuntimeException exception) {
+                connection.rollback();
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public AgentEventRecord appendEvent(
+            String turnId,
+            String threadId,
+            String type,
+            Map<String, Object> data,
+            long now
+    ) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "INSERT INTO agent_events(turn_id, thread_id, type, data, created_at) VALUES (?, ?, ?, ?, ?)",
+                     Statement.RETURN_GENERATED_KEYS)) {
+            statement.setString(1, turnId);
+            statement.setString(2, threadId);
+            statement.setString(3, type);
+            statement.setString(4, json.writeValueAsString(data == null ? Map.of() : data));
+            statement.setLong(5, now);
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+                if (!keys.next()) {
+                    throw new ChatException(ChatException.Reason.INTERNAL, "无法保存 Agent 事件");
+                }
+                return new AgentEventRecord(keys.getLong(1), turnId, threadId, type, data, now);
+            }
+        } catch (SQLException | JsonProcessingException exception) {
+            throw new ChatException(ChatException.Reason.INTERNAL, "无法保存 Agent 事件：" + exception.getMessage());
+        }
+    }
+
+    public List<AgentEventRecord> events(String threadId, long after) {
+        return events(threadId, after, "id > ?");
+    }
+
+    public List<AgentEventRecord> visibleEvents(String threadId) {
+        return events(
+                threadId,
+                -1,
+                "id >= ? AND type NOT IN ('assistant.delta', 'turn.started')"
+        );
+    }
+
+    public long latestEventId(String threadId) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT COALESCE(MAX(id), 0) FROM agent_events WHERE thread_id = ?")) {
+            statement.setString(1, threadId);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next() ? row.getLong(1) : 0;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    private List<AgentEventRecord> events(String threadId, long after, String condition) {
+        String sql = "SELECT id, turn_id, thread_id, type, data, created_at FROM agent_events "
+                + "WHERE thread_id = ? AND " + condition + " ORDER BY created_at, id";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, threadId);
+            statement.setLong(2, after);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<AgentEventRecord> events = new ArrayList<>();
+                while (rows.next()) {
+                    events.add(readEvent(rows));
+                }
+                return events;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    private Optional<AgentTurnRecord> findOne(String sql, String value) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, value);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next() ? Optional.of(readTurn(row)) : Optional.empty();
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    private void initialize() throws SQLException {
+        try (Connection connection = open(); Statement statement = connection.createStatement()) {
+            for (String sql : SCHEMA.split(";")) {
+                if (!sql.isBlank()) {
+                    statement.execute(sql);
+                }
+            }
+            statement.executeUpdate(
+                    "UPDATE agent_turns SET status = 'failed', "
+                            + "error = CASE WHEN error IS NULL OR error = '' "
+                            + "THEN 'OpenBot 服务重启，上一条回复已中断' ELSE error END, "
+                            + "updated_at = " + System.currentTimeMillis()
+                            + " WHERE status IN " + ACTIVE_STATUSES
+            );
+        }
+    }
+
+    private AgentTurnRecord readTurn(ResultSet row) throws SQLException {
+        return new AgentTurnRecord(
+                row.getString("id"),
+                row.getString("thread_id"),
+                row.getString("status"),
+                row.getString("native_session_id"),
+                row.getString("answer_text"),
+                row.getString("error"),
+                row.getLong("created_at"),
+                row.getLong("updated_at")
+        );
+    }
+
+    private AgentEventRecord readEvent(ResultSet row) throws SQLException {
+        String raw = row.getString("data");
+        try {
+            Map<String, Object> data = raw == null || raw.isBlank()
+                    ? new LinkedHashMap<>()
+                    : json.readValue(raw, EVENT_DATA);
+            return new AgentEventRecord(
+                    row.getLong("id"),
+                    row.getString("turn_id"),
+                    row.getString("thread_id"),
+                    row.getString("type"),
+                    data,
+                    row.getLong("created_at")
+            );
+        } catch (JsonProcessingException exception) {
+            throw new SQLException("无法读取 Agent 事件", exception);
+        }
+    }
+
+    private Connection open() throws SQLException {
+        return SqliteConnections.open(databaseUrl);
+    }
+
+    private ChatException databaseFailure(SQLException exception) {
+        return new ChatException(
+                ChatException.Reason.INTERNAL,
+                "无法访问 OpenBot Turn 数据：" + exception.getMessage()
+        );
+    }
+}
