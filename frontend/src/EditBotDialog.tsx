@@ -2,18 +2,25 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import BotAvatar from './BotAvatar'
 import BotAvatarPicker from './BotAvatarPicker'
+import BotMemorySettings from './BotMemorySettings'
+import BotSkillSettings from './BotSkillSettings'
+import BotAutomationSettings from './BotAutomationSettings'
 import { errorMessage } from './apiRequest'
 import type { Bot, BotPatch } from './useBots'
 
+type EditTab = 'general' | 'advanced'
+
 interface Props {
   bot: Bot
+  initialTab?: EditTab
   onClose: () => void
   onSave: (patch: BotPatch) => Promise<Bot>
 }
 
-export default function EditBotDialog({ bot, onClose, onSave }: Props) {
+export default function EditBotDialog({ bot, initialTab = 'general', onClose, onSave }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const nameRef = useRef<HTMLInputElement>(null)
+  const [tab, setTab] = useState<EditTab>(initialTab)
   const [name, setName] = useState(bot.name)
   const [avatar, setAvatar] = useState(bot.avatar)
   const [color, setColor] = useState(bot.color)
@@ -24,9 +31,11 @@ export default function EditBotDialog({ bot, onClose, onSave }: Props) {
     const dialog = dialogRef.current
     if (dialog && !dialog.open) {
       dialog.showModal()
-      window.requestAnimationFrame(() => nameRef.current?.focus())
+      if (initialTab === 'general') {
+        window.requestAnimationFrame(() => nameRef.current?.focus())
+      }
     }
-  }, [])
+  }, [initialTab])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -59,10 +68,10 @@ export default function EditBotDialog({ bot, onClose, onSave }: Props) {
       onClick={(event) => {
         if (event.target === event.currentTarget && !saving) event.currentTarget.close()
       }}
-      className="m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-[440px] overflow-y-auto rounded-2xl border border-[#e4e2de] bg-[#f8f7f4] p-0 text-[#24241f] shadow-[0_24px_70px_#17181155] backdrop:bg-[#1f201b]/45"
+      className={`m-auto max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] overflow-y-auto rounded-2xl border border-[#e4e2de] bg-[#f8f7f4] p-0 text-[#24241f] shadow-[0_24px_70px_#17181155] backdrop:bg-[#1f201b]/45 ${tab === 'advanced' ? 'max-w-[820px]' : 'max-w-[500px]'}`}
     >
-      <form onSubmit={submit} className="px-4 py-4 sm:px-5">
-        <header className="mb-5 flex items-center justify-between gap-3">
+      <div className="px-4 py-4 sm:px-5">
+        <header className="flex items-center justify-between gap-3">
           <h2 id="edit-bot-title" className="text-[18px] font-semibold tracking-tight">编辑 Bot</h2>
           <button
             type="button"
@@ -75,43 +84,77 @@ export default function EditBotDialog({ bot, onClose, onSave }: Props) {
           </button>
         </header>
 
-        <div className="flex items-center gap-2.5 sm:gap-3">
-          <div role="img" aria-label="头像预览">
-            <BotAvatar bot={{ avatar, color }} className="size-10 text-[18px]" />
-          </div>
-          <input
-            ref={nameRef}
-            aria-label="名称"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            maxLength={40}
-            required
-            disabled={saving}
-            placeholder="名称"
-            className="h-9 min-w-0 flex-1 rounded-md border border-[#d2d0ca] bg-transparent px-3 text-[13px] placeholder:text-[#98968f] focus:border-[#706f67] focus:outline-none disabled:opacity-60"
-          />
+        <div role="tablist" aria-label="Bot 编辑分类" className="mt-4 flex w-fit rounded-lg bg-[#ecebe7] p-0.5">
           <button
-            type="submit"
-            disabled={saving || !name.trim()}
-            className="shrink-0 rounded-lg bg-[#efeeea] px-3 py-2 text-[12px] font-medium text-[#3f423c] hover:bg-[#e6e5e0] disabled:bg-[#eae9e4] disabled:text-[#92938b]"
+            type="button"
+            role="tab"
+            aria-selected={tab === 'general'}
+            onClick={() => setTab('general')}
+            className={`rounded-md px-4 py-1.5 text-[12px] font-medium ${tab === 'general' ? 'bg-white text-[#292b25] shadow-sm' : 'text-[#686b62] hover:text-[#30322c]'}`}
           >
-            {saving ? '保存中…' : '保存'}
+            通用
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'advanced'}
+            onClick={() => setTab('advanced')}
+            className={`rounded-md px-4 py-1.5 text-[12px] font-medium ${tab === 'advanced' ? 'bg-white text-[#292b25] shadow-sm' : 'text-[#686b62] hover:text-[#30322c]'}`}
+          >
+            高级
           </button>
         </div>
 
-        <div className="mt-5">
-          <BotAvatarPicker
-            compact
-            avatar={avatar}
-            color={color}
-            disabled={saving}
-            onAvatarChange={setAvatar}
-            onColorChange={setColor}
-          />
+        {tab === 'general' ? (
+          <form onSubmit={submit} className="mt-5">
+            <div className="flex items-center gap-2.5 sm:gap-3">
+              <div role="img" aria-label="头像预览">
+                <BotAvatar bot={{ avatar, color }} className="size-10 text-[18px]" />
+              </div>
+              <input
+                ref={nameRef}
+                aria-label="名称"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                maxLength={40}
+                required
+                disabled={saving}
+                placeholder="名称"
+                className="h-9 min-w-0 flex-1 rounded-md border border-[#d2d0ca] bg-transparent px-3 text-[13px] placeholder:text-[#98968f] focus:border-[#706f67] focus:outline-none disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={saving || !name.trim()}
+                className="shrink-0 rounded-lg bg-[#444641] px-3 py-2 text-[12px] font-medium text-white hover:bg-[#30322c] disabled:opacity-50"
+              >
+                {saving ? '保存中…' : '保存'}
+              </button>
+            </div>
 
-          {error && <p role="alert" className="mt-3 rounded-lg border border-[#ead4cf] bg-[#fff7f4] px-3 py-2 text-[12px] text-[#8d3e35]">{error}</p>}
-        </div>
-      </form>
+            <div className="mt-5">
+              <BotAvatarPicker
+                compact
+                avatar={avatar}
+                color={color}
+                disabled={saving}
+                onAvatarChange={setAvatar}
+                onColorChange={setColor}
+              />
+            </div>
+
+            {error && <p role="alert" className="mt-3 rounded-lg border border-[#ead4cf] bg-[#fff7f4] px-3 py-2 text-[12px] text-[#8d3e35]">{error}</p>}
+          </form>
+        ) : (
+          <div className="mt-4">
+            <p className="rounded-xl border border-[#dfded7] bg-[#fffefa] px-4 py-3 text-[12px] leading-5 text-[#686b62]">
+              高级设置独立保存。记忆、Skill 和自动化触发会立即或在下一轮对话中生效。
+            </p>
+            <BotMemorySettings key={`memory:${bot.id}`} botId={bot.id} />
+            <BotSkillSettings key={`skills:${bot.id}`} botId={bot.id} />
+            <BotAutomationSettings key={`automations:${bot.id}`} botId={bot.id} />
+          </div>
+        )}
+      </div>
     </dialog>
   )
 }

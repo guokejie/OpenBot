@@ -2,6 +2,7 @@ package com.openbot.chat.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -33,7 +34,10 @@ import com.openbot.bot.controller.BotMemoryController;
 import com.openbot.bot.controller.BotMemoryMcpController;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.repository.BotMemoryStore;
+import com.openbot.bot.repository.BotSkillStore;
 import com.openbot.bot.service.BotMemoryTool;
+import com.openbot.bot.service.BotSkillTool;
+import com.openbot.bot.memory.MemoryCaptureService;
 import com.openbot.bot.service.BotService;
 import com.openbot.chat.controller.ChatController;
 import com.openbot.chat.controller.ConversationController;
@@ -46,8 +50,10 @@ import com.openbot.chat.repository.ChatRepository;
 import com.openbot.chat.runtime.AgentTurnRunner;
 import com.openbot.chat.runtime.CodexAgentTurnRunner;
 import com.openbot.chat.runtime.CodexWorkspacePolicy;
+import com.openbot.chat.runtime.McpServerMount;
 import com.openbot.common.http.ApiValidationExceptionHandler;
 import com.openbot.connect.runtime.ConnectedAppsRuntimeService;
+import com.openbot.schedule.service.ScheduledTaskTool;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -75,6 +81,25 @@ class AgentTurnServiceTest {
         ChatRepository chats = new ChatRepository(database);
         AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
         ImmediateRunner runner = new ImmediateRunner();
+        MemoryCaptureService capture = mock(MemoryCaptureService.class);
+        BotSkillStore skills = new BotSkillStore(temp.resolve("skills").toString());
+        ScheduledTaskTool scheduleTool = mock(ScheduledTaskTool.class);
+        McpServerMount scheduleMount = new McpServerMount(
+                "http://127.0.0.1:8080/api/internal/bot-schedules/mcp/test",
+                "test"
+        );
+        when(scheduleTool.open(
+                org.mockito.ArgumentMatchers.eq("bot-1"),
+                org.mockito.ArgumentMatchers.any()
+        )).thenReturn(scheduleMount);
+        skills.save(
+                "bot-1",
+                "weekly-report",
+                "---\nname: weekly-report\ndescription: 生成周报\n---\n\n# 步骤\n\n按实收金额汇总。\n",
+                true,
+                null,
+                "test"
+        );
         AgentTurnService service = new AgentTurnService(
                 bots,
                 providers,
@@ -83,13 +108,24 @@ class AgentTurnServiceTest {
                 new AgentEventBroker(),
                 runner,
                 mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                new BotMemoryStore(temp.resolve("memory").toString()),
+                skills,
+                mock(BotMemoryTool.class),
+                new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                scheduleTool,
+                capture,
                 temp.resolve("workspaces").toString()
         );
 
         ChatService conversations = new ChatService(bots, chats, turns);
         String threadId = conversations.threads("bot-1", true).getFirst().getThread().getId();
         AgentTurnRecord started = service.start("bot-1", threadId, "检查项目");
+        assertThat(runner.request.skillsText())
+                .contains("weekly-report")
+                .contains("按实收金额汇总");
+        assertThat(runner.request.skillsTool()).isNotNull();
+        assertThat(runner.request.schedulesTool()).isEqualTo(scheduleMount);
+        assertThat(runner.request.unattended()).isFalse();
         assertThat(started.getError()).describedAs("turn failure").isNull();
         assertThat(started.getStatus()).isEqualTo("running");
         runner.observer.sessionStarted("codex-session");
@@ -99,6 +135,14 @@ class AgentTurnServiceTest {
         runner.observer.assistantDelta("正常");
         runner.observer.assistantCompleted("项目正常");
         runner.observer.completed();
+        verify(capture).noteTurn(
+                "bot-1",
+                threadId,
+                "与 测试 Bot 的对话",
+                "检查项目",
+                "项目正常",
+                started.getId()
+        );
 
         ChatThreadDto thread = conversations.thread("bot-1", threadId);
         assertThat(thread.getThread().getNativeSessionId()).isEqualTo("codex-session");
@@ -130,7 +174,12 @@ class AgentTurnServiceTest {
                 new AgentEventBroker(),
                 runner,
                 mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                new BotMemoryStore(temp.resolve("memory").toString()),
+                new BotSkillStore(temp.resolve("skills").toString()),
+                mock(BotMemoryTool.class),
+                new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class),
                 temp.resolve("cancel-workspaces").toString()
         );
 
@@ -162,7 +211,12 @@ class AgentTurnServiceTest {
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, new AgentEventBroker(), runner,
                 mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                new BotMemoryStore(temp.resolve("memory").toString()),
+                new BotSkillStore(temp.resolve("skills").toString()),
+                mock(BotMemoryTool.class),
+                new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class),
                 temp.resolve("workspaces").toString()
         );
         ChatService conversations = new ChatService(bots, chats, turns);
@@ -227,7 +281,12 @@ class AgentTurnServiceTest {
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, new AgentEventBroker(), runner,
                 mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("retry-memory").toString()), mock(BotMemoryTool.class),
+                new BotMemoryStore(temp.resolve("retry-memory").toString()),
+                new BotSkillStore(temp.resolve("retry-skills").toString()),
+                mock(BotMemoryTool.class),
+                new BotSkillTool(new BotSkillStore(temp.resolve("retry-skills").toString()), "8080"),
+                mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class),
                 temp.resolve("retry-workspaces").toString()
         );
         String threadId = chats.createThread("bot-1", "Retry attachment", null).getId();
@@ -266,7 +325,12 @@ class AgentTurnServiceTest {
         ImmediateRunner runner = new ImmediateRunner();
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, events, runner, mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                new BotMemoryStore(temp.resolve("memory").toString()),
+                new BotSkillStore(temp.resolve("skills").toString()),
+                mock(BotMemoryTool.class),
+                new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class),
                 temp.resolve("workspaces").toString()
         );
         ChatService conversations = new ChatService(bots, chats, turns);
@@ -353,7 +417,12 @@ class AgentTurnServiceTest {
         })) {
             AgentTurnService service = new AgentTurnService(
                     bots, providers, chats, turns, events, runner, mock(ConnectedAppsRuntimeService.class),
-                    new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                    new BotMemoryStore(temp.resolve("memory").toString()),
+                    new BotSkillStore(temp.resolve("skills").toString()),
+                    mock(BotMemoryTool.class),
+                    new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                    mock(ScheduledTaskTool.class),
+                    mock(MemoryCaptureService.class),
                     temp.resolve("workspace").toString()
             );
             ChatService conversations = new ChatService(bots, chats, turns);
@@ -455,7 +524,11 @@ class AgentTurnServiceTest {
         ImmediateRunner runner = new ImmediateRunner();
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, new AgentEventBroker(), runner, mock(ConnectedAppsRuntimeService.class),
-                memory, tool, temp.resolve("workspaces").toString()
+                memory, new BotSkillStore(temp.resolve("skills").toString()), tool,
+                new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
+                mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class),
+                temp.resolve("workspaces").toString()
         );
         MockMvc http = MockMvcBuilders.standaloneSetup(
                 new BotMemoryController(bots, memory), new BotMemoryMcpController(tool)

@@ -17,6 +17,11 @@ server:
 openbot:
   database-file: "${OPENBOT_DATABASE_FILE:${user.home}/.openbot/openbot.db}"
   memory-root: "${OPENBOT_MEMORY_ROOT:${user.home}/.openbot/memory}"
+  memory:
+    capture-enabled: "${OPENBOT_MEMORY_CAPTURE_ENABLED:true}"
+    capture-quiet-ms: "${OPENBOT_MEMORY_CAPTURE_QUIET_MS:120000}"
+    capture-max-turns: "${OPENBOT_MEMORY_CAPTURE_MAX_TURNS:6}"
+  skill-root: "${OPENBOT_SKILL_ROOT:${user.home}/.openbot/skills}"
   workspace-root: "${OPENBOT_WORKSPACE_ROOT:${user.home}/.openbot/workspaces}"
   ai:
     codex-cli: "${OPENBOT_CODEX_CLI:codex}"

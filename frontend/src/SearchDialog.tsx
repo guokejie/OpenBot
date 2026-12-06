@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { apiRequest, errorMessage } from './apiRequest'
 
 export interface SearchHit {
-  type: 'message' | 'memory' | 'event'
+  type: 'message' | 'memory' | 'skill' | 'event'
   botId: string
   botName: string
   threadId: string | null
@@ -111,7 +111,7 @@ export default function SearchDialog({ onOpenHit, onClose }: Props) {
                 >
                   <span className="flex items-center gap-2">
                     <span className="rounded-full bg-[#e7ebdf] px-1.5 py-0.5 text-[9px] font-medium text-[#52643b]">
-                      {hit.type === 'memory' ? '记忆' : hit.type === 'event' ? '事件' : '消息'}
+                      {hit.type === 'memory' ? '记忆' : hit.type === 'skill' ? 'Skill' : hit.type === 'event' ? '事件' : '消息'}
                     </span>
                     <span className="truncate text-[11px] font-semibold text-[#3f423a]">{hit.botName || hit.botId}</span>
                     {hit.threadTitle && <span className="truncate text-[10px] text-[#777a70]">/ {hit.threadTitle}</span>}

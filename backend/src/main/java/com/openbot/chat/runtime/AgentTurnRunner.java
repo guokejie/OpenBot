@@ -30,8 +30,24 @@ public interface AgentTurnRunner {
             return null;
         }
 
+        default McpServerMount skillsTool() {
+            return null;
+        }
+
+        default McpServerMount schedulesTool() {
+            return null;
+        }
+
         default String memoryText() {
             return "";
+        }
+
+        default String skillsText() {
+            return "";
+        }
+
+        default boolean unattended() {
+            return false;
         }
     }
 

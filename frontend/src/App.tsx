@@ -113,6 +113,7 @@ export default function App() {
   const [createBotOpen, setCreateBotOpen] = useState(false)
   const [botMenuId, setBotMenuId] = useState<string | null>(null)
   const [editBot, setEditBot] = useState<Bot | null>(null)
+  const [editBotTab, setEditBotTab] = useState<'general' | 'advanced'>('general')
   const [deleteTarget, setDeleteTarget] = useState<Bot | null>(null)
   const [conversationDialog, setConversationDialog] = useState<'new' | ConversationSummary | null>(null)
   const [deleteConversation, setDeleteConversation] = useState<ConversationSummary | null>(null)
@@ -124,12 +125,13 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.matchMedia('(min-width: 768px)').matches)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'ai'>('overview')
+  const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'bot' | 'ai'>('overview')
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [diagnosticsTurnId, setDiagnosticsTurnId] = useState<string | null>(null)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [pendingSearchThread, setPendingSearchThread] = useState<{ botId: string, threadId: string } | null>(null)
+  const [pendingEditBotId, setPendingEditBotId] = useState<string | null>(null)
   const connectors = useConnectors()
   const connectionCount = connectors.accounts.filter((account) => account.status === 'ACTIVE').length
   const health = useBackendHealth()
@@ -189,6 +191,13 @@ export default function App() {
       setPendingSearchThread(null)
     }
   }, [activeBot?.id, chat.activeThreadId, chat.conversations, pendingSearchThread])
+
+  useEffect(() => {
+    if (!pendingEditBotId || activeBot?.id !== pendingEditBotId) return
+    setPendingEditBotId(null)
+    setEditBotTab('advanced')
+    setEditBot(activeBot)
+  }, [activeBot, pendingEditBotId])
 
   useEffect(() => {
     if (bots.length && !bots.some((bot) => bot.id === activeBotId)) {
@@ -253,7 +262,7 @@ export default function App() {
     void connectors.refresh()
   }
 
-  function openSettings(page: 'overview' | 'ai' = 'overview') {
+  function openSettings(page: 'overview' | 'bot' | 'ai' = 'overview') {
     setSettingsStartPage(page)
     setSettingsOpen(true)
   }
@@ -261,6 +270,12 @@ export default function App() {
   function openSearchHit(hit: SearchHit) {
     setSearchOpen(false)
     setAccountMenuOpen(false)
+    if (hit.type === 'memory' || hit.type === 'skill') {
+      setPendingEditBotId(hit.botId)
+      setEditBotTab('advanced')
+      if (hit.botId !== activeBotId) setActiveBotId(hit.botId)
+      return
+    }
     if (!hit.threadId) {
       setActiveBotId(hit.botId)
       return
@@ -554,18 +569,6 @@ export default function App() {
                 className="size-7 shrink-0 rounded-lg"
               />
               <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">OpenBot 工作区</span>
-              <button
-                type="button"
-                aria-label="搜索所有对话"
-                title="搜索所有对话 (⌘K)"
-                onClick={() => setSearchOpen(true)}
-                className="grid size-7 shrink-0 place-items-center rounded-full text-[#666960] hover:bg-[#e1e1dd] hover:text-[#31342d]"
-              >
-                <svg viewBox="0 0 20 20" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-                  <circle cx="8.5" cy="8.5" r="5.2" />
-                  <path d="m12.4 12.4 3.7 3.7" strokeLinecap="round" />
-                </svg>
-              </button>
             </div>
 
             <nav aria-label="Bot 列表" className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -708,6 +711,7 @@ export default function App() {
                           role="menuitem"
                           onClick={() => {
                             setBotMenuId(null)
+                            setEditBotTab('general')
                             setEditBot(bot)
                           }}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-[#efefe9]"
@@ -768,6 +772,19 @@ export default function App() {
                       </div>
                     </div>
                     <div className="my-1 h-px bg-[#ecebe5]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false)
+                        setSearchOpen(true)
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left text-[12px] hover:bg-[#efefe9]"
+                    >
+                      <span aria-hidden="true" className="w-4 text-center text-[14px] text-[#69705f]">⌕</span>
+                      搜索所有对话
+                      <span className="ml-auto text-[9px] text-[#96988f]">⌘K</span>
+                    </button>
                     <button
                       type="button"
                       role="menuitem"
@@ -1061,8 +1078,13 @@ export default function App() {
       )}
       {editBot && (
         <EditBotDialog
+          key={`${editBot.id}:${editBotTab}`}
           bot={editBot}
-          onClose={() => setEditBot(null)}
+          initialTab={editBotTab}
+          onClose={() => {
+            setEditBot(null)
+            setEditBotTab('general')
+          }}
           onSave={(patch) => updateBot(editBot.id, patch)}
         />
       )}

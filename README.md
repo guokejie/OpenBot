@@ -36,10 +36,13 @@ OpenBot 是一个 **本地优先的 AI Agent 工作区**。你可以为产品、
 | **回合工作回执** | 每次任务结束后记录原始任务、耗时、工具成功与失败数量、Token 用量、交付文件和具体文件变更。 |
 | **文件变更审阅** | 直接查看新增、修改、删除的文件和 Unified Diff，并从回执打开当前会话的只读工作区浏览文件。 |
 | **失败恢复与诊断** | 失败回合可从原任务和原工作目录重试，不会重复插入用户消息；也可以展开完整事件、工具输入和输出。 |
-| **全局搜索** | 搜索历史消息、附件文件名、回合工具事件和 Bot 长期记忆，并直接跳回对应会话。 |
+| **全局搜索** | 搜索历史消息、附件文件名、回合工具事件、Bot 记忆主题和 Skill，并直接跳到对应内容。 |
 | **人在回路中** | Agent 遇到关键选择时弹出问题卡；涉及受保护操作时展示审批卡，处理完继续原任务。 |
 | **文件进、文件出** | 支持拖入或上传 `.txt`、`.md`、`.csv`，Agent 生成的文件会作为下载卡片附着在会话中。 |
-| **Bot 长期记忆** | 每个 Bot 单独维护一份 `MEMORY.md`，可在设置中查看、编辑、清空或关闭，也可在对话中明确让它记住偏好。 |
+| **Bot 分层记忆** | 主记忆、主题记忆和变更历史分开保存。Bot 可以记住、修正、忘记、读取或更新主题，每个变更都能手动恢复。 |
+| **自动记忆提炼** | 成功对话会先进入缓冲；连续 6 轮或会话安静 2 分钟后，后台模型提取长期偏好、事实和决策，校验证据后自动写入。 |
+| **Bot Skills** | 每个 Bot 可维护独立 `SKILL.md`，启用后自动用于匹配任务；Bot 也能提议新 Skill，默认审核后才会启用。 |
+| **自动化触发** | 支持每天、每周、Cron、一次性、Webhook 和应用事件，可选择时区、过滤事件、启停、立即运行，并在独立会话中执行、保留运行历史。 |
 | **连接真实工作工具** | 通过 Composio 管理连接器；当前提供 GitHub、Gmail 授权、读写范围设置和 GitHub 仓库浏览。 |
 | **本地数据存储** | Bot、会话、消息、附件和记忆默认保存在本机 SQLite 与文件目录中。 |
 
@@ -51,7 +54,7 @@ OpenBot 是一个 **本地优先的 AI Agent 工作区**。你可以为产品、
 4. 遇到需要你决定的事项，Agent 在原会话中追问；回答后任务继续。
 5. 回合结束后查看工作回执、Token 用量、文件 Diff 和交付文件。
 6. 失败时直接重试或打开诊断视图；结果和过程记录在刷新后仍然保留。
-7. 重要的长期偏好可以写入 Bot 记忆，从下一轮对话开始生效。
+7. 重要的长期偏好写入 Bot 记忆；重复任务的方法可以保存为 Skill，从下一轮对话开始生效。
 
 ## 产品界面
 
@@ -77,6 +80,93 @@ OpenBot 是一个 **本地优先的 AI Agent 工作区**。你可以为产品、
 <p align="center">
   <a href="docs/images/openbot-search.png">
     <img src="docs/images/openbot-search.png" width="82%" alt="OpenBot 全局搜索" />
+  </a>
+</p>
+
+### 记忆与 Skill
+
+<p align="center">
+  <a href="docs/images/openbot-edit-bot-general.png">
+    <img src="docs/images/openbot-edit-bot-general.png" width="49%" alt="OpenBot 编辑 Bot 通用页" />
+  </a>
+  <a href="docs/images/openbot-memory-skills.png">
+    <img src="docs/images/openbot-memory-skills.png" width="49%" alt="OpenBot 编辑 Bot 高级页：记忆与 Skill" />
+  </a>
+</p>
+
+在 Bot 菜单中进入「编辑 Bot」。通用页只管理头像和背景色，高级页管理记忆、Skill 和自动化触发：
+
+- **Bot 记忆**保存每轮都会加载的核心偏好和事实。
+- **主题记忆**保存项目、客户或领域的详细资料；每轮只注入主题索引，Bot 需要时通过 `topic_read` 读取全文。
+- **变更历史**记录每次创建、编辑和删除，可一键恢复。
+- **Skills**管理 `SKILL.md`。启用后，匹配任务的 Skill 会自动加入 Agent 指令。
+- Bot 通过对话创建的新 Skill 默认停用，需要你在设置里审阅后启用。
+
+一个最小 Skill 示例：
+
+```markdown
+---
+name: weekly-report
+description: 根据销售数据生成固定格式的周报
+---
+
+# 目标
+
+生成包含摘要、指标和风险的 Markdown 周报。
+
+# 步骤
+
+1. 读取本周销售数据。
+2. 按实收金额汇总。
+3. 对比上周并标记异常。
+4. 输出周报并列出数据缺口。
+```
+
+<p align="center">
+  <a href="docs/images/openbot-skill-editor.png">
+    <img src="docs/images/openbot-skill-editor.png" width="82%" alt="OpenBot SKILL.md 编辑器" />
+  </a>
+</p>
+
+### 自动化触发
+
+高级页的「自动化触发」支持：
+
+- 每天或每周的固定时间
+- 六字段 Cron：`秒 分 时 日 月 周`
+- 一次性执行时间
+- Webhook：外部系统向 Bot 的私有地址发送 JSON 后启动
+- 应用事件：按 `event_type` 和 JSON Payload 过滤后再启动
+- IANA 时区，例如 `Asia/Shanghai`
+- 可选工作目录；留空时使用 Bot 默认工作区
+- 启停、立即运行和历史记录
+
+每次运行都会创建一个独立会话，并自动使用该 Bot 当前的记忆和已启用 Skill。同一自动化不会同时运行两份：时间触发发生重叠时记录为跳过，Webhook 和应用事件则进入有限长度的队列。
+
+除了在界面中手动添加，也可以直接在对话里说：
+
+> 每天早上 9 点整理过去 24 小时的行业新闻，输出三条摘要。
+
+Bot 会调用 `automation_info` / `automation_manage` 创建持久化自动化，并回报时区、首次运行时间或触发地址。后续还可以通过自然语言查询、修改、暂停、立即运行或删除任务；创建前会检查是否已经有相同指令和触发规则的任务。
+
+Webhook 和应用事件使用私有 URL。调用时可以通过 `X-OpenBot-Event`、`X-GitHub-Event`、`X-GitLab-Event` 或 `X-Event-Key` 传事件类型，通过 `X-OpenBot-Delivery` 或 `X-GitHub-Delivery` 传投递 ID。重复投递会被忽略；上一轮仍在运行时，新事件进入队列，不会丢失。
+
+例如创建一个事件类型为 `pull_request`、过滤条件为 `{"action":"opened"}` 的自动化后，可以这样模拟 GitHub 投递：
+
+```bash
+curl -X POST "http://127.0.0.1:8080/api/automation-triggers/<trigger-token>" \
+  -H "Content-Type: application/json" \
+  -H "X-GitHub-Event: pull_request" \
+  -H "X-GitHub-Delivery: delivery-42" \
+  -d '{"action":"opened","number":42}'
+```
+
+<p align="center">
+  <a href="docs/images/openbot-schedules.png">
+    <img src="docs/images/openbot-schedules.png" width="49%" alt="OpenBot 自动化列表" />
+  </a>
+  <a href="docs/images/openbot-schedule-editor.png">
+    <img src="docs/images/openbot-schedule-editor.png" width="49%" alt="OpenBot 自动化编辑器" />
   </a>
 </p>
 
@@ -140,6 +230,10 @@ npm run dev
 | `SERVER_ADDRESS` | `0.0.0.0` | 后端监听地址；本地使用建议设为 `127.0.0.1` |
 | `OPENBOT_DATABASE_FILE` | `~/.openbot/openbot.db` | SQLite 数据文件 |
 | `OPENBOT_MEMORY_ROOT` | `~/.openbot/memory` | Bot 长期记忆目录 |
+| `OPENBOT_MEMORY_CAPTURE_ENABLED` | `true` | 是否启用自动记忆提炼 |
+| `OPENBOT_MEMORY_CAPTURE_QUIET_MS` | `120000` | 会话安静多久后触发提炼 |
+| `OPENBOT_MEMORY_CAPTURE_MAX_TURNS` | `6` | 累计多少轮后立即触发提炼 |
+| `OPENBOT_SKILL_ROOT` | `~/.openbot/skills` | Bot Skill 目录 |
 | `OPENBOT_WORKSPACE_ROOT` | `~/.openbot/workspaces` | Bot 默认工作目录 |
 | `OPENBOT_CODEX_CLI` | `codex` | Codex CLI 可执行文件路径 |
 | `OPENBOT_CHAT_TIMEOUT_SECONDS` | `180` | 单个 Agent 回合的超时时间 |
@@ -154,17 +248,26 @@ npm run dev
 OpenBot 采用本地优先设计，但它不是完全离线的产品：
 
 - Bot、会话、消息和附件默认保存在 `~/.openbot/openbot.db`。
-- Bot 记忆默认保存在 `~/.openbot/memory/<bot-id>/MEMORY.md`。
+- Bot 主记忆保存在 `~/.openbot/memory/<bot-id>/MEMORY.md`。
+- 主题记忆保存在 `~/.openbot/memory/<bot-id>/topics/`，变更历史保存在同目录的 `journal.json`。
+- Skill 保存在 `~/.openbot/skills/<bot-id>/<skill-name>/SKILL.md`，启停状态保存在同 Bot 目录的 `skills.json`。
 - Bot 默认工作区位于 `~/.openbot/workspaces/<bot-id>/`；会话也可以使用你明确指定的本地目录。
 - 任务上下文会发送给已配置的 AI 引擎；连接外部工具时，相关数据也会提交给对应连接器。
+- 自动记忆提炼会把待提炼的成功对话和当前记忆发送给 Bot 使用的 AI 引擎；可在 Bot 的「编辑 Bot → 高级 → 自动提炼」中关闭。
 - Codex 按受控工作区和审批策略启动。检测到会话工作区中存在可绕过隔离的命令规则时，当前回合会停用终端工具。
 - Bot 的应用访问范围按 `read` 或 `write` 配置，具体可用能力仍取决于对应连接器的授权结果。
+- 自动化触发、最近运行状态和运行历史保存在 `~/.openbot/openbot.db`。
 
 ## 当前边界
 
 - 当前 Bot 对话执行只支持 Codex；其他 AI 提供方仍处于配置与检测阶段。
 - 输入附件当前支持 `.txt`、`.md`、`.csv`，单次最多 10 个，总计不超过 25 MB。
 - Bot 记忆单份上限为 24 KB、200 行。
+- 自动提炼只处理成功回合；失败、无回复和已关闭记忆的回合不会进入提炼。
+- 自动化触发需要 OpenBot 后端保持运行；时间触发在停机期间错过的最新任务会在 12 小时内补跑一次，更早的轮次记录为错过。Webhook 和事件投递需要源系统能够访问 OpenBot 后端地址。
+- 每个 Bot 最多保存 40 个记忆主题，单个主题不超过 64 KB。
+- 每个 Bot 最多保存 100 个 Skill，单个 `SKILL.md` 不超过 256 KB。
+- 自动注入对话的 Skill 总内容上限为 64 KB。
 - 当前仓库包含前后端源码，需要分别启动前后端；尚未打包为独立桌面应用。
 
 ## 开发与构建

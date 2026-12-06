@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react'
 import { apiRequest, errorMessage } from './apiRequest'
+import BotMemoryTopics, { type MemoryTopicSummary } from './BotMemoryTopics'
+import MemoryJournal from './MemoryJournal'
 
 interface BotMemory {
   enabled: boolean
+  autoCapture: boolean
   text: string
   revision: string
   maxBytes: number
   maxLines: number
+  topics: MemoryTopicSummary[]
 }
 
 export default function BotMemorySettings({ botId }: { botId: string }) {
@@ -66,6 +70,22 @@ export default function BotMemorySettings({ botId }: { botId: string }) {
     }
   }
 
+  async function toggleAutoCapture() {
+    if (!memory || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const value = await apiRequest<BotMemory>(`${url}/auto-capture`, 'PATCH', undefined, JSON.stringify({
+        autoCapture: !memory.autoCapture,
+      }))
+      setMemory({ ...memory, autoCapture: value.autoCapture })
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function reload() {
     setBusy(true)
     setError('')
@@ -81,6 +101,14 @@ export default function BotMemorySettings({ botId }: { botId: string }) {
     }
   }
 
+  async function refreshTopics() {
+    try {
+      setMemory(await apiRequest<BotMemory>(url))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
   return (
     <section className="mt-5 rounded-xl border border-[#D8D8D5] bg-[#E9E9E7] p-4">
       <div className="flex items-start justify-between gap-3">
@@ -89,21 +117,36 @@ export default function BotMemorySettings({ botId }: { botId: string }) {
           <p className="mt-0.5 text-[12px] leading-5 text-[#595957]">在这个 Bot 的会话之间保留偏好和事实。</p>
         </div>
         {memory && (
-          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-[#41413F]">
-            <input
-              type="checkbox"
-              checked={memory.enabled}
-              disabled={busy}
-              onChange={() => void toggle()}
-              className="accent-[#444442]"
-            />
-            使用记忆
-          </label>
+          <div className="flex shrink-0 items-center gap-3">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-[#41413F]">
+              <input
+                type="checkbox"
+                checked={memory.autoCapture}
+                disabled={busy}
+                onChange={() => void toggleAutoCapture()}
+                className="accent-[#444442]"
+              />
+              自动提炼
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[12px] text-[#41413F]">
+              <input
+                type="checkbox"
+                checked={memory.enabled}
+                disabled={busy}
+                onChange={() => void toggle()}
+                className="accent-[#444442]"
+              />
+              使用记忆
+            </label>
+          </div>
         )}
       </div>
 
       {memory && (
         <>
+          <p className="mt-1 text-[10px] leading-4 text-[#777a70]">
+            自动提炼会在连续 6 轮或会话安静 2 分钟后，从成功对话中提取长期事实和偏好。
+          </p>
           <textarea
             aria-label="长期记忆"
             value={draft}
@@ -145,6 +188,12 @@ export default function BotMemorySettings({ botId }: { botId: string }) {
               </button>
             </div>
           </div>
+          <BotMemoryTopics
+            botId={botId}
+            topics={memory.topics}
+            onChanged={() => void refreshTopics()}
+          />
+          <MemoryJournal botId={botId} onReverted={() => void reload()} />
         </>
       )}
 
