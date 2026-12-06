@@ -60,6 +60,8 @@ class AgentTurnRepositoryTest {
         AgentTurnRepository reopened = repository();
 
         assertThat(reopened.active("thread-1")).isEmpty();
+        assertThat(repository().eventsForTurn("thread-1", "turn-1"))
+                .extracting(AgentEventRecord::getType).containsExactly("turn.failed");
         assertThat(reopened.find("turn-1")).isPresent()
                 .get()
                 .satisfies(turn -> {

@@ -153,14 +153,19 @@ public class ChatRepository {
                 existing.getUpdatedAt()
         ));
         long now = System.currentTimeMillis();
-        String sql = "UPDATE bot_threads SET title = ?, workspace_path = ?, archived = ?, updated_at = ? WHERE id = ?";
+        String sql = """
+                UPDATE bot_threads SET title = ?, workspace_path = ?, archived = ?, updated_at = ?,
+                  native_session_id = CASE WHEN workspace_path IS ? THEN native_session_id ELSE NULL END
+                WHERE id = ?
+                """;
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, title);
             statement.setString(2, workspacePath);
             statement.setInt(3, archived ? 1 : 0);
             statement.setLong(4, now);
-            statement.setString(5, threadId);
+            statement.setString(5, workspacePath);
+            statement.setString(6, threadId);
             if (statement.executeUpdate() == 0) {
                 throw new ChatException(ChatException.Reason.NOT_FOUND, "对话不存在");
             }
@@ -253,6 +258,30 @@ public class ChatRepository {
                     }
                 }
                 return List.copyOf(messages.values());
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public List<ChatMessageRecord> recentMessagesBefore(String threadId, String messageId, int limit) {
+        String sql = """
+                SELECT m.* FROM messages m
+                WHERE m.thread_id = ? AND m.role IN ('user', 'assistant') AND trim(m.text) <> ''
+                  AND m.rowid < (SELECT rowid FROM messages WHERE id = ? AND thread_id = m.thread_id)
+                ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, threadId);
+            statement.setString(2, messageId);
+            statement.setInt(3, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<ChatMessageRecord> messages = new ArrayList<>();
+                while (rows.next()) {
+                    messages.add(readMessage(rows));
+                }
+                return messages;
             }
         } catch (SQLException exception) {
             throw databaseFailure(exception);
@@ -379,19 +408,8 @@ public class ChatRepository {
         }
     }
 
-    public void deleteForBot(String botId) {
-        try (Connection connection = open()) {
-            connection.setAutoCommit(false);
-            try {
-                deleteThreadRows(connection, "bot_id = ?", botId);
-                connection.commit();
-            } catch (SQLException exception) {
-                connection.rollback();
-                throw exception;
-            }
-        } catch (SQLException exception) {
-            throw databaseFailure(exception);
-        }
+    public void deleteForBot(Connection connection, String botId) throws SQLException {
+        deleteThreadRows(connection, "bot_id = ?", botId);
     }
 
     public ChatThreadRecord thread(String threadId) {

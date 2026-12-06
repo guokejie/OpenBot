@@ -93,6 +93,10 @@ final class TurnFiles {
         return prompt;
     }
 
+    String outputPath() {
+        return output.toString();
+    }
+
     List<ChatFile> delivered() throws IOException {
         try (DirectoryStream<Path> root = Files.newDirectoryStream(workspace)) {
             if (root instanceof SecureDirectoryStream<Path> secureRoot) {

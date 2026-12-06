@@ -46,6 +46,10 @@ public interface AgentTurnRunner {
             return "";
         }
 
+        default List<Map<String, String>> recoveryHistory() {
+            return List.of();
+        }
+
         default boolean unattended() {
             return false;
         }
@@ -65,6 +69,9 @@ public interface AgentTurnRunner {
     interface AgentTurnObserver {
 
         void sessionStarted(String nativeSessionId);
+
+        default void sessionRebuilt() {
+        }
 
         void assistantDelta(String delta);
 

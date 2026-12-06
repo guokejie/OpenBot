@@ -466,6 +466,10 @@ export default function App() {
       )
     }
 
+    if (event.type === 'turn.context_rebuilt') {
+      return <li role="status" className="pl-8.5 text-[11px] text-[#777a70]">{eventString(event, 'message')}</li>
+    }
+
     if (event.type === 'turn.cancelled') {
       return <li className="pl-8.5 text-[11px] text-[#777a70]">已停止这个回合</li>
     }
@@ -484,8 +488,9 @@ export default function App() {
     node: renderMessage(message),
   }))
   const receiptsByTurn = new Map((chat.thread?.receipts ?? []).map((receipt) => [receipt.id, receipt]))
+  const terminalEventTimes = new Map<string, number>()
   for (const event of chat.events) {
-    if (event.type === 'tool.started') {
+    if (event.type === 'tool.started' || event.type === 'turn.context_rebuilt') {
       timeline.push({
         key: `event-${event.id}`,
         createdAt: event.createdAt,
@@ -499,22 +504,8 @@ export default function App() {
         node: renderEvent(event, requestResolutions.get(requestId)),
       })
     } else if (event.type === 'turn.completed' || event.type === 'turn.failed' || event.type === 'turn.cancelled') {
-      const receipt = receiptsByTurn.get(event.turnId)
-      if (receipt) {
-        timeline.push({
-          key: `receipt-${receipt.id}`,
-          createdAt: event.createdAt,
-          node: (
-            <TurnReceiptCard
-              receipt={receipt}
-              onRetry={async (turnId) => {
-                await chat.retry(turnId)
-              }}
-              onDiagnostics={setDiagnosticsTurnId}
-              onOpenWorkspace={() => setWorkspaceOpen(true)}
-            />
-          ),
-        })
+      if (receiptsByTurn.has(event.turnId)) {
+        terminalEventTimes.set(event.turnId, event.createdAt)
         continue
       }
       timeline.push({
@@ -523,6 +514,23 @@ export default function App() {
         node: renderEvent(event),
       })
     }
+  }
+  for (const receipt of receiptsByTurn.values()) {
+    if (receipt.status === 'running') continue
+    timeline.push({
+      key: `receipt-${receipt.id}`,
+      createdAt: terminalEventTimes.get(receipt.id) ?? receipt.updatedAt,
+      node: (
+        <TurnReceiptCard
+          receipt={receipt}
+          onRetry={async (turnId, acknowledgeActivity) => {
+            await chat.retry(turnId, acknowledgeActivity)
+          }}
+          onDiagnostics={setDiagnosticsTurnId}
+          onOpenWorkspace={() => setWorkspaceOpen(true)}
+        />
+      ),
+    })
   }
   timeline.sort((left, right) => left.createdAt - right.createdAt)
   const activeHasActivity = chat.events.some((event) =>

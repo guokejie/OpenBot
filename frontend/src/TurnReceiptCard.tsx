@@ -3,7 +3,7 @@ import type { TurnFileChange, TurnReceipt } from './useChatThread'
 
 interface Props {
   receipt: TurnReceipt
-  onRetry: (turnId: string) => Promise<void>
+  onRetry: (turnId: string, acknowledgeActivity: boolean) => Promise<void>
   onDiagnostics: (turnId: string) => void
   onOpenWorkspace: () => void
 }
@@ -20,6 +20,7 @@ const failureLabels: Record<string, string> = {
   quota: '额度',
   timeout: '超时',
   process: '进程',
+  interrupted: '服务重启',
   tool: '工具',
   unknown: '未知',
 }
@@ -74,9 +75,12 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
   const [selectedPath, setSelectedPath] = useState(receipt.files[0]?.path ?? '')
   const [retrying, setRetrying] = useState(false)
   const [retryError, setRetryError] = useState('')
+  const [acknowledgeActivity, setAcknowledgeActivity] = useState(false)
   const selected = receipt.files.find((file) => file.path === selectedPath) ?? receipt.files[0]
   const terminal = receipt.status === 'completed' || receipt.status === 'failed' || receipt.status === 'cancelled'
   const canRetry = receipt.status === 'failed' || receipt.status === 'cancelled'
+
+  const requiresReview = canRetry && receipt.externalActivity.length > 0
 
   useEffect(() => {
     if (!receipt.files.some((file) => file.path === selectedPath)) {
@@ -85,11 +89,12 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
   }, [receipt.files, selectedPath])
 
   async function retry() {
-    if (retrying) return
+    if (retrying || (requiresReview && !acknowledgeActivity)) return
     setRetrying(true)
     setRetryError('')
     try {
-      await onRetry(receipt.id)
+      await onRetry(receipt.id, acknowledgeActivity)
+      setAcknowledgeActivity(false)
     } catch (cause) {
       setRetryError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -98,7 +103,7 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
   }
 
   return (
-    <li>
+    <li id={`receipt-${receipt.id}`}>
       <section className={`overflow-hidden rounded-xl border ${receipt.status === 'failed' ? 'border-[#e3c9c2] bg-[#fffaf8]' : 'border-[#d9dcd2] bg-[#f3f5ee]'}`}>
         <button
           type="button"
@@ -122,6 +127,17 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
               <p className="line-clamp-3 whitespace-pre-wrap text-[11px] leading-5 text-[#5f6259]">
                 <span className="font-medium text-[#3f423a]">原始任务：</span>{receipt.prompt}
               </p>
+            )}
+
+            {receipt.retryOf && (
+              <a className="text-[11px] text-[#4f6b43] underline" href={`#receipt-${receipt.retryOf}`}>
+                查看上次回合
+              </a>
+            )}
+            {receipt.workspacePath ? (
+              <p className="break-all text-[11px] text-[#686b62]">执行目录：{receipt.workspacePath}</p>
+            ) : canRetry && (
+              <p className="text-[11px] text-[#686b62]">旧回合没有保存执行目录，继续时使用当前会话目录。</p>
             )}
 
             {terminal && (
@@ -178,6 +194,22 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
               </div>
             )}
 
+            {requiresReview && (
+              <div className="rounded-lg border border-[#ddceb0] bg-[#fffaf0] p-2.5 text-[11px] text-[#554727]">
+                <p className="font-medium">继续前请核对上次的外部操作</p>
+                <ul className="my-1 list-disc space-y-0.5 pl-4">
+                  {receipt.externalActivity.map((activity) => <li key={activity}>{activity}</li>)}
+                </ul>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={acknowledgeActivity}
+                    onChange={(event) => setAcknowledgeActivity(event.target.checked)}
+                  />
+                  我已核对，可以继续
+                </label>
+              </div>
+            )}
             {retryError && <p role="alert" className="text-[10px] text-[#8d3e35]">{retryError}</p>}
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button
@@ -185,7 +217,7 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
                 onClick={onOpenWorkspace}
                 className="mr-auto rounded-lg border border-[#d7d9d1] bg-white/70 px-2.5 py-1.5 text-[10px] font-medium text-[#4f5249] hover:bg-white"
               >
-                打开工作区
+                打开当前工作区
               </button>
               <button
                 type="button"
@@ -197,11 +229,11 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
               {canRetry && (
                 <button
                   type="button"
-                  disabled={retrying}
+                  disabled={retrying || (requiresReview && !acknowledgeActivity)}
                   onClick={() => void retry()}
                   className="rounded-lg bg-[#444641] px-3 py-1.5 text-[10px] font-medium text-white hover:bg-[#30322c] disabled:opacity-50"
                 >
-                  {retrying ? '正在重试…' : '重试本回合'}
+                  {retrying ? '正在启动…' : receipt.failureKind === 'interrupted' ? '继续任务' : '重试本回合'}
                 </button>
               )}
             </div>

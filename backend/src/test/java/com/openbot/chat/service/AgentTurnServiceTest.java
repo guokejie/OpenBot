@@ -266,7 +266,7 @@ class AgentTurnServiceTest {
     }
 
     @Test
-    void restoresTheOriginalAttachmentWhenRetrying() {
+    void restoresTheExactAttachmentAndWorkspaceAfterRestart() throws Exception {
         String database = temp.resolve("retry-attachment.db").toString();
         BotService bots = mock(BotService.class);
         AiProviderService providers = mock(AiProviderService.class);
@@ -278,35 +278,92 @@ class AgentTurnServiceTest {
         ChatRepository chats = new ChatRepository(database);
         AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
         ImmediateRunner runner = new ImmediateRunner();
+        String workspaceRoot = temp.resolve("retry-workspaces").toString();
+        BotMemoryStore memory = new BotMemoryStore(temp.resolve("retry-memory").toString());
+        BotSkillStore skills = new BotSkillStore(temp.resolve("retry-skills").toString());
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, new AgentEventBroker(), runner,
-                mock(ConnectedAppsRuntimeService.class),
-                new BotMemoryStore(temp.resolve("retry-memory").toString()),
-                new BotSkillStore(temp.resolve("retry-skills").toString()),
-                mock(BotMemoryTool.class),
-                new BotSkillTool(new BotSkillStore(temp.resolve("retry-skills").toString()), "8080"),
-                mock(ScheduledTaskTool.class),
-                mock(MemoryCaptureService.class),
-                temp.resolve("retry-workspaces").toString()
+                mock(ConnectedAppsRuntimeService.class), memory, skills, mock(BotMemoryTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class), workspaceRoot
         );
-        String threadId = chats.createThread("bot-1", "Retry attachment", null).getId();
+        Path originalWorkspace = temp.resolve("original");
+        Path movedWorkspace = temp.resolve("moved");
+        String threadId = chats.createThread("bot-1", "Retry attachment", originalWorkspace.toString()).getId();
 
-        AgentTurnRecord failed = service.start(
-                "bot-1",
-                threadId,
-                "处理附件",
-                List.of(new MockMultipartFile(
-                        "files", "sales.csv", "text/csv", "amount\n10\n".getBytes(StandardCharsets.UTF_8)
-                ))
+        AgentTurnRecord first = service.start("bot-1", threadId, "原始要求");
+        runner.observer.assistantCompleted("原始回答");
+        runner.observer.completed();
+
+        AgentTurnRecord interrupted = service.start("bot-1", threadId, "处理附件", List.of(new MockMultipartFile(
+                "files", "sales.csv", "text/csv", "amount\n10\n".getBytes(StandardCharsets.UTF_8)
+        )));
+        runner.observer.sessionStarted("original-codex-thread");
+        runner.observer.assistantDelta("上一轮已生成一部分内容");
+        runner.observer.toolStarted("send-1", "openbot_connected_apps · gmail_send_email", "", Map.of(
+                "server", "openbot_connected_apps", "tool", "gmail_send_email"
+        ));
+        runner.observer.toolCompleted("send-1", true, Map.of());
+        String previousOutput = turns.find(interrupted.getId()).orElseThrow().getOutputPath();
+        Files.writeString(originalWorkspace.resolve(previousOutput).resolve("partial.md"), "已有的草稿");
+
+        AgentTurnRepository reopened = new AgentTurnRepository(database, new ObjectMapper());
+        AgentTurnService resumed = new AgentTurnService(
+                bots, providers, chats, reopened, new AgentEventBroker(), runner,
+                mock(ConnectedAppsRuntimeService.class), memory, skills, mock(BotMemoryTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
+                mock(MemoryCaptureService.class), workspaceRoot
         );
-        runner.observer.failed("读取超时");
-        service.retry("bot-1", threadId, failed.getId());
+        ChatService conversations = new ChatService(bots, chats, reopened);
+        assertThat(conversations.thread("bot-1", threadId).getReceipts().getLast())
+                .satisfies(receipt -> {
+                    assertThat(receipt.getFailureKind()).isEqualTo("interrupted");
+                    assertThat(receipt.getExternalActivity()).containsExactly("gmail_send_email（工具已报告完成）");
+                });
 
+        chats.updateThread(threadId, "Retry attachment", movedWorkspace.toString(), false);
+        AgentTurnRecord later = resumed.start("bot-1", threadId, "处理附件", List.of(new MockMultipartFile(
+                "files", "sales.csv", "text/csv", "amount\n20\n".getBytes(StandardCharsets.UTF_8)
+        )));
+        assertThat(later.getUserMessageId()).isNotEqualTo(interrupted.getUserMessageId());
+        assertThat(runner.request.nativeSessionId()).isNull();
+        runner.observer.sessionStarted("moved-codex-thread");
+        runner.observer.assistantCompleted("另一份附件已处理");
+        runner.observer.completed();
+
+        MockMvc http = MockMvcBuilders.standaloneSetup(
+                new ChatController(conversations, resumed, reopened, new AgentEventBroker())
+        ).setControllerAdvice(new ApiValidationExceptionHandler()).build();
+        String retryUrl = "/api/bots/bot-1/threads/" + threadId + "/turns/" + interrupted.getId() + "/retry";
+        http.perform(post(retryUrl)).andExpect(status().isConflict());
+        http.perform(post(retryUrl).param("acknowledgeActivity", "true")).andExpect(status().isAccepted());
+
+        AgentTurnRecord retried = reopened.active(threadId).orElseThrow();
+        assertThat(retried.getRetryOf()).isEqualTo(interrupted.getId());
+        assertThat(retried.getUserMessageId()).isEqualTo(interrupted.getUserMessageId());
+        assertThat(retried.getWorkspacePath()).isEqualTo(originalWorkspace.toString());
+        assertThat(runner.request.workspace()).isEqualTo(originalWorkspace);
+        assertThat(runner.request.nativeSessionId()).isNull();
+        assertThat(runner.request.recoveryHistory()).containsExactly(
+                Map.of("role", "user", "text", "原始要求"),
+                Map.of("role", "assistant", "text", "原始回答")
+        );
         assertThat(runner.request.prompt())
-                .contains("处理附件")
-                .contains("sales.csv")
-                .contains("<attached-file");
-        assertThat(chats.messages(threadId)).hasSize(1);
+                .contains("处理附件", "<attached-file", "sales.csv", previousOutput,
+                        "上一轮已生成一部分内容", "gmail_send_email")
+                .doesNotContain("另一份附件已处理");
+        String path = runner.request.prompt().split("<attached-file path=\"", 2)[1].split("\"", 2)[0];
+        assertThat(Files.readString(originalWorkspace.resolve(path))).isEqualTo("amount\n10\n");
+        assertThat(chats.messages(threadId)).hasSize(5);
+        assertThat(chats.messages(threadId).getFirst().getId()).isEqualTo(first.getUserMessageId());
+
+        runner.observer.sessionStarted("retry-codex-thread");
+        runner.observer.assistantCompleted("续跑完成");
+        runner.observer.completed();
+        assertThat(chats.findThread("bot-1", threadId).orElseThrow().getNativeSessionId()).isNull();
+        resumed.start("bot-1", threadId, "总结所有工作");
+        assertThat(runner.request.workspace()).isEqualTo(movedWorkspace);
+        assertThat(runner.request.recoveryHistory()).contains(Map.of("role", "assistant", "text", "续跑完成"));
     }
 
     @Test
@@ -557,17 +614,28 @@ class AgentTurnServiceTest {
                 .andExpect(status().isConflict());
         http.perform(get("/api/bots/bot-2/memory")).andExpect(jsonPath("$.data.text").value(""));
 
+        String otherThread = chats.createThread("bot-2", "Other bot", null).getId();
+        service.start("bot-2", otherThread, "周报默认按什么金额口径？");
+        assertThat(runner.request.memoryText()).doesNotContain("周报按实收金额统计。");
+        assertThat(runner.request.recoveryHistory()).isEmpty();
+        assertThat(runner.request.nativeSessionId()).isNull();
+        runner.observer.assistantCompleted("请告诉我统计口径");
+        runner.observer.completed();
+
+        http.perform(put(url).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(
+                        Map.of("text", "周报按订单金额统计。", "revision", memory.get("bot-1").getRevision()))))
+                .andExpect(status().isOk());
         String nextMessage = "周报默认按什么金额口径？";
         service.start("bot-1", firstThread, nextMessage);
         assertThat(runner.request.nativeSessionId()).isEqualTo("sales-memory-session");
-        assertThat(runner.request.memoryText()).contains("周报按实收金额统计。");
+        assertThat(runner.request.memoryText()).contains("周报按订单金额统计。").doesNotContain("周报按实收金额统计。");
         assertThat(chats.messages(firstThread).getLast().getText()).isEqualTo(nextMessage);
-        runner.observer.assistantCompleted("实收金额");
+        runner.observer.assistantCompleted("订单金额");
         runner.observer.completed();
 
         String secondThread = chats.createThread("bot-1", "Second", temp.resolve("project").toString()).getId();
         service.start("bot-1", secondThread, "生成周报");
-        assertThat(runner.request.memoryText()).contains("周报按实收金额统计。");
+        assertThat(runner.request.memoryText()).contains("周报按订单金额统计。").doesNotContain("周报按实收金额统计。");
         String activeMcp = URI.create(runner.request.memoryTool().getUrl()).getPath();
         http.perform(patch(url).contentType(MediaType.APPLICATION_JSON).content("{\"enabled\":false}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.enabled").value(false));
@@ -578,7 +646,7 @@ class AgentTurnServiceTest {
         service.start("bot-1", thirdThread, "生成周报");
         assertThat(runner.request.memoryText()).isEmpty();
         assertThat(runner.request.memoryTool()).isNull();
-        assertThat(memory.get("bot-1").getText()).contains("周报按实收金额统计。");
+        assertThat(memory.get("bot-1").getText()).contains("周报按订单金额统计。");
         http.perform(put(url).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(
                         Map.of("text", "", "revision", memory.get("bot-1").getRevision()))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.text").value(""));

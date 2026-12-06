@@ -155,11 +155,37 @@ public class BotRepository {
         }
     }
 
-    public boolean delete(String id) {
-        try (Connection connection = open();
-             PreparedStatement statement = connection.prepareStatement("DELETE FROM bots WHERE id = ?")) {
+    public boolean delete(Connection connection, String id) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM bots WHERE id = ?")) {
             statement.setString(1, id);
             return statement.executeUpdate() > 0;
+        }
+    }
+
+    public void queueMemoryDeletion(Connection connection, String id) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO pending_bot_memory_deletions (bot_id) VALUES (?)")) {
+            statement.setString(1, id);
+            statement.executeUpdate();
+        }
+    }
+
+    public boolean hasPendingMemoryDeletion(Connection connection, String id) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM pending_bot_memory_deletions WHERE bot_id = ?")) {
+            statement.setString(1, id);
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    public void completeMemoryDeletion(String id) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "DELETE FROM pending_bot_memory_deletions WHERE bot_id = ?")) {
+            statement.setString(1, id);
+            statement.executeUpdate();
         } catch (SQLException exception) {
             throw databaseFailure(exception);
         }
@@ -179,6 +205,11 @@ public class BotRepository {
         SqliteConnections.enableWal(databaseUrl);
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
             statement.execute(SCHEMA);
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS pending_bot_memory_deletions (
+                      bot_id TEXT PRIMARY KEY
+                    )
+                    """);
             boolean hasPinned = false;
             boolean hasSoul = false;
             boolean hasConnectedApps = false;
@@ -205,7 +236,7 @@ public class BotRepository {
                 statement.execute("ALTER TABLE bots ADD COLUMN connector_scopes TEXT NOT NULL DEFAULT '{}'");
             }
         }
-        if (count() == 0) {
+        if (count() == 0 && canSeedDefaultBots()) {
             long now = System.currentTimeMillis();
             create(new BotRecord(
                     "frontend",
@@ -231,6 +262,16 @@ public class BotRepository {
                     now + 1,
                     now + 1
             ));
+        }
+    }
+
+    private boolean canSeedDefaultBots() throws SQLException {
+        try (Connection connection = open();
+             Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("""
+                     SELECT 1 FROM pending_bot_memory_deletions WHERE bot_id IN ('frontend', 'backend')
+                     """)) {
+            return !rows.next();
         }
     }
 
