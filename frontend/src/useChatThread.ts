@@ -37,6 +37,43 @@ export interface AgentEvent {
   createdAt: number
 }
 
+export interface TurnFileChange {
+  path: string
+  kind: string
+  diff: string
+  additions: number
+  deletions: number
+}
+
+export interface TurnArtifact {
+  name: string
+  size: number
+}
+
+export interface TurnUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  reported: boolean
+}
+
+export interface TurnReceipt {
+  id: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  prompt: string
+  error: string | null
+  failureKind: string | null
+  retryOf: string | null
+  createdAt: number
+  updatedAt: number
+  durationMs: number
+  toolCount: number
+  failedToolCount: number
+  files: TurnFileChange[]
+  artifacts: TurnArtifact[]
+  usage: TurnUsage | null
+}
+
 export interface ConversationSummary {
   id: string
   botId: string
@@ -60,6 +97,7 @@ export interface ChatThread {
   messages: ChatMessage[]
   activeTurn: AgentTurn | null
   events: AgentEvent[]
+  receipts: TurnReceipt[]
   eventCursor: number
 }
 
@@ -425,6 +463,25 @@ export function useChatThread(botId: string | undefined) {
     )
   }
 
+  async function retry(turnId: string): Promise<AgentTurn> {
+    if (!botId || !activeThreadId) {
+      throw new Error('请先选择一个对话')
+    }
+    const targetBotId = botId
+    const targetThreadId = activeThreadId
+    const next = await apiRequest<AgentTurn>(
+      `/api/bots/${encodeURIComponent(targetBotId)}/threads/${encodeURIComponent(targetThreadId)}/turns/${encodeURIComponent(turnId)}/retry`,
+      'POST',
+    )
+    if (activeBot.current === targetBotId && activeThread.current === targetThreadId) {
+      setError(null)
+      setActiveTurn(next)
+      await loadThread(targetBotId, targetThreadId, false)
+      void loadConversations(targetBotId, targetThreadId)
+    }
+    return next
+  }
+
   const sending = starting || activeTurn?.status === 'running'
   return {
     conversations,
@@ -446,5 +503,6 @@ export function useChatThread(botId: string | undefined) {
     cancel,
     decideApproval,
     answerQuestion,
+    retry,
   }
 }

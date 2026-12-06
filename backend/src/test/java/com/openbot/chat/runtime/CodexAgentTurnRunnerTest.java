@@ -104,6 +104,10 @@ class CodexAgentTurnRunnerTest {
                         send({"jsonrpc": "2.0", "method": "item/completed",
                               "params": {"threadId": "session-1", "turnId": "native-turn-1", "completedAtMs": 4,
                                          "item": {"id": "message-1", "type": "agentMessage", "text": "你好"}}})
+                        send({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated",
+                              "params": {"threadId": "session-1", "turnId": "native-turn-1",
+                                         "tokenUsage": {"total": {"inputTokens": 1200, "outputTokens": 300,
+                                                                  "cachedInputTokens": 400}}}})
                         send({"jsonrpc": "2.0", "method": "turn/completed",
                               "params": {"threadId": "session-1", "turn": {"id": "native-turn-1", "status": "completed"}}})
                     elif request_id is not None and method is None:
@@ -170,6 +174,10 @@ class CodexAgentTurnRunnerTest {
         assertThat(observer.tools).containsExactly("commandExecution:pwd");
         assertThat(observer.deltas).containsExactly("你", "好");
         assertThat(observer.finalText).isEqualTo("你好");
+        assertThat(observer.usage)
+                .containsEntry("inputTokens", 1200L)
+                .containsEntry("outputTokens", 300L)
+                .containsEntry("cachedInputTokens", 400L);
         runner.close();
     }
 
@@ -230,6 +238,7 @@ class CodexAgentTurnRunnerTest {
         private final CountDownLatch completed = new CountDownLatch(1);
         private final List<String> tools = new ArrayList<>();
         private final List<String> deltas = new ArrayList<>();
+        private Map<String, Object> usage;
         private volatile String sessionId;
         private volatile String finalText;
         private volatile String failure;
@@ -247,6 +256,11 @@ class CodexAgentTurnRunnerTest {
         @Override
         public void assistantCompleted(String text) {
             finalText = text;
+        }
+
+        @Override
+        public void usageUpdated(Map<String, Object> usage) {
+            this.usage = usage;
         }
 
         @Override

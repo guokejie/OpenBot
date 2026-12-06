@@ -5,10 +5,13 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.service.BotService;
 import com.openbot.chat.domain.AgentTurnRecord;
+import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.domain.ChatFile;
 import com.openbot.chat.domain.ChatThreadRecord;
@@ -18,6 +21,7 @@ import com.openbot.chat.dto.CreateThreadDto;
 import com.openbot.chat.dto.UpdateThreadDto;
 import com.openbot.chat.repository.AgentTurnRepository;
 import com.openbot.chat.repository.ChatRepository;
+import com.openbot.chat.vo.TurnReceiptVo;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -55,11 +59,22 @@ public class ChatService {
         ChatThreadRecord thread = requireThread(botId, threadId);
         long cursor = turns.latestEventId(thread.getId());
         AgentTurnRecord activeTurn = turns.active(thread.getId()).orElse(null);
+        List<AgentEventRecord> events = turns.visibleEvents(thread.getId());
+        Map<String, List<AgentEventRecord>> eventsByTurn = events.stream()
+                .collect(Collectors.groupingBy(AgentEventRecord::getTurnId));
+        List<TurnReceiptVo> receipts = turns.turnsForThread(thread.getId()).stream()
+                .map(turn -> TurnReceiptAssembler.build(
+                        turn,
+                        eventsByTurn.getOrDefault(turn.getId(), List.of()),
+                        thread.getWorkspacePath()
+                ))
+                .toList();
         return new ChatThreadDto(
                 thread,
                 chats.messages(thread.getId()),
                 activeTurn,
-                turns.visibleEvents(thread.getId()),
+                events,
+                receipts,
                 cursor
         );
     }

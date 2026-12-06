@@ -107,6 +107,10 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
         private volatile String codexTurnId;
         private volatile String lastError;
         private volatile boolean sawAssistantDelta;
+        private boolean usageBaselineSet;
+        private long usageInputBaseline;
+        private long usageOutputBaseline;
+        private long usageCachedInputBaseline;
         private ScheduledFuture<?> timeout;
         private long timeoutGeneration;
 
@@ -557,6 +561,7 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                 }
                 case "item/started" -> toolStarted(params.path("item"));
                 case "item/completed" -> itemCompleted(params.path("item"));
+                case "thread/tokenUsage/updated" -> reportUsage(params);
                 case "turn/completed" -> {
                     JsonNode turn = params.path("turn");
                     if ("completed".equals(turn.path("status").asText())) {
@@ -581,6 +586,34 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                 default -> {
                 }
             }
+        }
+
+        private void reportUsage(JsonNode params) {
+            JsonNode total = params.path("tokenUsage").path("total");
+            if (!total.isObject()) {
+                return;
+            }
+            long input = Math.max(0, total.path("inputTokens").asLong(0));
+            long output = Math.max(0, total.path("outputTokens").asLong(0));
+            long cached = Math.max(0, total.path("cachedInputTokens").asLong(0));
+            if (codexTurnId == null || nativeCompleted) {
+                usageBaselineSet = true;
+                usageInputBaseline = input;
+                usageOutputBaseline = output;
+                usageCachedInputBaseline = cached;
+                return;
+            }
+            if (!usageBaselineSet) {
+                usageBaselineSet = true;
+                usageInputBaseline = 0;
+                usageOutputBaseline = 0;
+                usageCachedInputBaseline = 0;
+            }
+            observer.usageUpdated(Map.of(
+                    "inputTokens", Math.max(0, input - usageInputBaseline),
+                    "outputTokens", Math.max(0, output - usageOutputBaseline),
+                    "cachedInputTokens", Math.max(0, cached - usageCachedInputBaseline)
+            ));
         }
 
         private void toolStarted(JsonNode item) {

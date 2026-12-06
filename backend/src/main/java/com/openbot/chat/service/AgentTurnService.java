@@ -21,11 +21,15 @@ import com.openbot.chat.domain.AgentQuestion;
 import com.openbot.chat.domain.AgentTurnRecord;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.domain.ChatFile;
+import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.chat.repository.AgentTurnRepository;
 import com.openbot.chat.repository.ChatRepository;
 import com.openbot.chat.runtime.AgentTurnRunner;
 import com.openbot.chat.runtime.McpServerMount;
+import com.openbot.chat.vo.TurnDiagnosticsVo;
+import com.openbot.chat.vo.TurnReceiptVo;
+import com.openbot.chat.vo.AgentEventVo;
 import com.openbot.connect.runtime.ConnectedAppsRuntimeService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -79,8 +83,19 @@ public class AgentTurnService {
     }
 
     public AgentTurnRecord start(String botId, String threadId, String rawText, List<MultipartFile> uploads) {
+        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), true, null);
+    }
+
+    private AgentTurnRecord startInternal(
+            String botId,
+            String threadId,
+            String rawText,
+            List<ChatFile> files,
+            boolean recordUserMessage,
+            String retryOf
+    ) {
         String text = rawText == null ? "" : rawText.trim();
-        if (text.isEmpty() && uploads.isEmpty()) {
+        if (text.isEmpty() && (files == null || files.isEmpty())) {
             throw new ChatException(ChatException.Reason.BAD_REQUEST, "消息不能为空");
         }
         if (text.length() > MESSAGE_MAX) {
@@ -91,13 +106,16 @@ public class AgentTurnService {
         BotRecord bot = bots.get(botId);
         ensureCodexReady(bot);
         ChatThreadRecord thread = requireThread(botId, threadId);
-        List<ChatFile> files = TurnFiles.uploads(uploads);
         long now = System.currentTimeMillis();
         AgentTurnRecord turn = turns.create(
                 UUID.randomUUID().toString(),
                 thread.getId(),
                 thread.getNativeSessionId(),
-                now, text, files
+                now,
+                text,
+                files,
+                retryOf,
+                recordUserMessage
         );
         maybeTitleThread(bot, thread, text.isEmpty() ? files.getFirst().getName() : text);
         publish(turn, "turn.started", data());
@@ -142,6 +160,54 @@ public class AgentTurnService {
             failTurn(turn, messageOf(exception));
         }
         return turns.find(turn.getId()).orElse(turn);
+    }
+
+    public AgentTurnRecord retry(String botId, String threadId, String turnId) {
+        AgentTurnRecord previous = requireTurn(botId, threadId, turnId);
+        if (!"failed".equals(previous.getStatus()) && !"cancelled".equals(previous.getStatus())) {
+            throw new ChatException(ChatException.Reason.CONFLICT, "只有失败或已停止的回合可以重试");
+        }
+        if (previous.getPromptText() == null || previous.getPromptText().isBlank()) {
+            throw new ChatException(ChatException.Reason.CONFLICT, "这个回合没有可重试的原始任务");
+        }
+        return startInternal(
+                botId,
+                threadId,
+                previous.getPromptText(),
+                retryFiles(threadId, previous.getPromptText()),
+                false,
+                previous.getId()
+        );
+    }
+
+    private List<ChatFile> retryFiles(String threadId, String prompt) {
+        List<ChatMessageRecord> messages = chats.messages(threadId);
+        for (int index = messages.size() - 1; index >= 0; index--) {
+            ChatMessageRecord message = messages.get(index);
+            if (!"user".equals(message.getRole()) || !prompt.equals(message.getText())
+                    || message.getAttachments().isEmpty()) {
+                continue;
+            }
+            return message.getAttachments().stream()
+                    .map(attachment -> chats.attachment(
+                            threadId,
+                            message.getId(),
+                            attachment.getId()
+                    ).orElseThrow(() -> new ChatException(ChatException.Reason.NOT_FOUND, "原任务附件不存在")))
+                    .toList();
+        }
+        return List.of();
+    }
+
+    public TurnDiagnosticsVo diagnostics(String botId, String threadId, String turnId) {
+        AgentTurnRecord turn = requireTurn(botId, threadId, turnId);
+        ChatThreadRecord thread = requireThread(botId, threadId);
+        List<AgentEventRecord> events = turns.eventsForTurn(threadId, turnId);
+        TurnReceiptVo receipt = TurnReceiptAssembler.build(turn, events, thread.getWorkspacePath());
+        return new TurnDiagnosticsVo(
+                receipt,
+                events.stream().map(AgentEventVo::from).toList()
+        );
     }
 
     public AgentTurnRecord get(String botId, String threadId, String turnId) {
@@ -354,6 +420,13 @@ public class AgentTurnService {
         }
 
         @Override
+        public void usageUpdated(Map<String, Object> usage) {
+            if (isRunning(turn.getId())) {
+                publish(turn, "turn.usage", usage);
+            }
+        }
+
+        @Override
         public void approvalRequested(
                 String requestId,
                 String tool,
@@ -414,7 +487,15 @@ public class AgentTurnService {
                 String text = answer == null ? "" : answer;
                 if (turns.settle(turn, "completed", null, text, delivered)) {
                     running.remove(turn.getId());
-                    publish(turn, "turn.completed", data());
+                    publish(turn, "turn.completed", data(
+                            "files",
+                            delivered.stream()
+                                    .map(file -> Map.of(
+                                            "name", file.getName(),
+                                            "size", file.getContent().length
+                                    ))
+                                    .toList()
+                    ));
                 }
             } catch (IOException exception) {
                 failed("无法交付 Bot 文件：" + messageOf(exception));

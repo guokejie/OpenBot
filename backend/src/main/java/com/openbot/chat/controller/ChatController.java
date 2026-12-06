@@ -19,6 +19,7 @@ import com.openbot.chat.service.AgentTurnService;
 import com.openbot.chat.service.ChatService;
 import com.openbot.chat.vo.AgentTurnVo;
 import com.openbot.chat.vo.ChatThreadVo;
+import com.openbot.chat.vo.TurnDiagnosticsVo;
 import com.openbot.common.ApiResponse;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -100,6 +101,25 @@ public class ChatController {
             @PathVariable String threadId,
             @PathVariable String turnId) {
         return ApiResponse.success(AgentTurnVo.from(turns.get(botId, threadId, turnId)));
+    }
+
+    @GetMapping("/turns/{turnId}/diagnostics")
+    public ApiResponse<TurnDiagnosticsVo> diagnostics(
+            @PathVariable String botId,
+            @PathVariable String threadId,
+            @PathVariable String turnId) {
+        return ApiResponse.success(turns.diagnostics(botId, threadId, turnId));
+    }
+
+    @PostMapping("/turns/{turnId}/retry")
+    public ApiResponse<AgentTurnVo> retry(
+            @PathVariable String botId,
+            @PathVariable String threadId,
+            @PathVariable String turnId,
+            HttpServletResponse response) {
+        AgentTurnVo retried = AgentTurnVo.from(turns.retry(botId, threadId, turnId));
+        response.setStatus(HttpStatus.ACCEPTED.value());
+        return ApiResponse.success(retried);
     }
 
     @PostMapping("/turns/{turnId}/cancel")

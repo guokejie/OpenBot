@@ -21,6 +21,7 @@ public final class ChatThreadVo {
     private final List<ChatMessageVo> messages;
     private final AgentTurnVo activeTurn;
     private final List<AgentEventVo> events;
+    private final List<TurnReceiptVo> receipts;
     private final long eventCursor;
 
     public static ChatThreadVo from(ChatThreadDto chat) {
@@ -35,6 +36,7 @@ public final class ChatThreadVo {
                 chat.getMessages().stream().map(ChatMessageVo::from).toList(),
                 chat.getActiveTurn() == null ? null : AgentTurnVo.from(chat.getActiveTurn()),
                 chat.getEvents().stream().map(AgentEventVo::from).toList(),
+                chat.getReceipts(),
                 chat.getEventCursor()
         );
     }

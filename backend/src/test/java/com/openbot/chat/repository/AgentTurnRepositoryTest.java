@@ -3,6 +3,9 @@ package com.openbot.chat.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -62,6 +65,40 @@ class AgentTurnRepositoryTest {
                 .satisfies(turn -> {
                     assertThat(turn.getStatus()).isEqualTo("failed");
                     assertThat(turn.getError()).contains("服务重启");
+                });
+    }
+
+    @Test
+    void addsReceiptColumnsToAnExistingTurnDatabase() throws Exception {
+        Path database = temp.resolve("legacy.db");
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE TABLE agent_turns (
+                      id TEXT PRIMARY KEY,
+                      thread_id TEXT NOT NULL,
+                      status TEXT NOT NULL,
+                      native_session_id TEXT,
+                      answer_text TEXT NOT NULL DEFAULT '',
+                      error TEXT,
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL
+                    )
+                    """);
+            statement.execute("""
+                    INSERT INTO agent_turns
+                    (id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at)
+                    VALUES ('turn-1', 'thread-1', 'completed', NULL, '旧回复', NULL, 1, 2)
+                    """);
+        }
+
+        AgentTurnRepository repository = new AgentTurnRepository(database.toString(), new ObjectMapper());
+
+        assertThat(repository.find("turn-1")).isPresent()
+                .get()
+                .satisfies(turn -> {
+                    assertThat(turn.getPromptText()).isEmpty();
+                    assertThat(turn.getRetryOf()).isNull();
                 });
     }
 
