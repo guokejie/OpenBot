@@ -19,8 +19,10 @@ public final class TurnReceiptAssembler {
     public static TurnReceiptVo build(
             AgentTurnRecord turn,
             List<AgentEventRecord> events,
-            String workspacePath
+            String workspacePath,
+            List<String> externalActivity
     ) {
+        String executionWorkspace = turn.getWorkspacePath() == null ? workspacePath : turn.getWorkspacePath();
         Map<String, String> toolNames = new LinkedHashMap<>();
         Map<String, TurnReceiptVo.FileChange> files = new LinkedHashMap<>();
         List<TurnReceiptVo.Artifact> artifacts = new ArrayList<>();
@@ -42,7 +44,7 @@ public final class TurnReceiptAssembler {
                 }
                 String itemId = string(data.get("itemId"));
                 String tool = toolNames.getOrDefault(itemId, "");
-                for (TurnReceiptVo.FileChange file : fileChanges(data.get("output"), tool, workspacePath)) {
+                for (TurnReceiptVo.FileChange file : fileChanges(data.get("output"), tool, executionWorkspace)) {
                     files.put(file.getPath(), file);
                 }
             } else if ("turn.usage".equals(event.getType())) {
@@ -70,6 +72,8 @@ public final class TurnReceiptAssembler {
                 turn.getError(),
                 failureKind(turn),
                 turn.getRetryOf(),
+                turn.getWorkspacePath(),
+                externalActivity,
                 turn.getCreatedAt(),
                 updatedAt,
                 Math.max(0, updatedAt - turn.getCreatedAt()),
@@ -125,6 +129,9 @@ public final class TurnReceiptAssembler {
     private static String failureKind(AgentTurnRecord turn) {
         if (!"failed".equals(turn.getStatus())) {
             return null;
+        }
+        if (AgentTurnRecord.INTERRUPTION_MESSAGE.equals(turn.getError())) {
+            return "interrupted";
         }
         String error = turn.getError() == null ? "" : turn.getError().toLowerCase(Locale.ROOT);
         if (containsAny(error, "登录", "认证", "401", "403", "unauthorized", "sign in", "auth")) {

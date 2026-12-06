@@ -15,6 +15,8 @@ public final class TurnReceiptVo {
     private final String error;
     private final String failureKind;
     private final String retryOf;
+    private final String workspacePath;
+    private final List<String> externalActivity;
     private final long createdAt;
     private final long updatedAt;
     private final long durationMs;

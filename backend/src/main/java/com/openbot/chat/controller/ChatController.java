@@ -116,8 +116,9 @@ public class ChatController {
             @PathVariable String botId,
             @PathVariable String threadId,
             @PathVariable String turnId,
+            @RequestParam(defaultValue = "false") boolean acknowledgeActivity,
             HttpServletResponse response) {
-        AgentTurnVo retried = AgentTurnVo.from(turns.retry(botId, threadId, turnId));
+        AgentTurnVo retried = AgentTurnVo.from(turns.retry(botId, threadId, turnId, acknowledgeActivity));
         response.setStatus(HttpStatus.ACCEPTED.value());
         return ApiResponse.success(retried);
     }

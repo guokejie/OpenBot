@@ -107,6 +107,7 @@ public class AiProviderService {
     }
 
     public AiProviderListDto describe(boolean fresh) {
+        // 1. 查询缓存
         if (!fresh && cached != null && cachedAt != null
                 && Duration.between(cachedAt, Instant.now()).compareTo(CACHE_AGE) < 0) {
             return cached;
@@ -117,6 +118,7 @@ public class AiProviderService {
                 return cached;
             }
             Instant now = Instant.now();
+            // 2. 使用 CLI 命令去查询本机是否有 codex 和 Kimi
             AiProviderListDto next = new AiProviderListDto(
                     List.of(describeCodex(false), describeKimi(false)),
                     now

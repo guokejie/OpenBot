@@ -64,6 +64,8 @@ export interface TurnReceipt {
   error: string | null
   failureKind: string | null
   retryOf: string | null
+  workspacePath: string | null
+  externalActivity: string[]
   createdAt: number
   updatedAt: number
   durationMs: number
@@ -463,14 +465,14 @@ export function useChatThread(botId: string | undefined) {
     )
   }
 
-  async function retry(turnId: string): Promise<AgentTurn> {
+  async function retry(turnId: string, acknowledgeActivity: boolean): Promise<AgentTurn> {
     if (!botId || !activeThreadId) {
       throw new Error('请先选择一个对话')
     }
     const targetBotId = botId
     const targetThreadId = activeThreadId
     const next = await apiRequest<AgentTurn>(
-      `/api/bots/${encodeURIComponent(targetBotId)}/threads/${encodeURIComponent(targetThreadId)}/turns/${encodeURIComponent(turnId)}/retry`,
+      `/api/bots/${encodeURIComponent(targetBotId)}/threads/${encodeURIComponent(targetThreadId)}/turns/${encodeURIComponent(turnId)}/retry?acknowledgeActivity=${acknowledgeActivity}`,
       'POST',
     )
     if (activeBot.current === targetBotId && activeThread.current === targetThreadId) {

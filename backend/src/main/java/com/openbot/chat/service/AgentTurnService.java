@@ -2,11 +2,13 @@ package com.openbot.chat.service;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import com.openbot.ai.dto.AiModelDto;
 import com.openbot.ai.dto.AiProviderDto;
@@ -44,6 +46,7 @@ public class AgentTurnService {
 
     private static final int MESSAGE_MAX = 20_000;
     private static final int ERROR_MAX = 2_000;
+    private static final int RECOVERY_HISTORY_MAX = 12_000;
 
     private final BotService bots;
     private final AiProviderService aiProviders;
@@ -99,11 +102,11 @@ public class AgentTurnService {
     }
 
     public AgentTurnRecord start(String botId, String threadId, String rawText, List<MultipartFile> uploads) {
-        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), true, null, false);
+        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), null, false);
     }
 
     public AgentTurnRecord startAutomation(String botId, String threadId, String rawText) {
-        return startInternal(botId, threadId, rawText, List.of(), true, null, true);
+        return startInternal(botId, threadId, rawText, List.of(), null, true);
     }
 
     private AgentTurnRecord startInternal(
@@ -111,8 +114,7 @@ public class AgentTurnService {
             String threadId,
             String rawText,
             List<ChatFile> files,
-            boolean recordUserMessage,
-            String retryOf,
+            AgentTurnRecord previous,
             boolean unattended
     ) {
         String text = rawText == null ? "" : rawText.trim();
@@ -127,23 +129,23 @@ public class AgentTurnService {
         BotRecord bot = bots.get(botId);
         ensureCodexReady(bot);
         ChatThreadRecord thread = requireThread(botId, threadId);
-        long now = System.currentTimeMillis();
+        Path workspace = workspace(bot, thread, previous);
         AgentTurnRecord turn = turns.create(
                 UUID.randomUUID().toString(),
                 thread.getId(),
-                thread.getNativeSessionId(),
-                now,
+                previous == null ? thread.getNativeSessionId() : null,
+                System.currentTimeMillis(),
                 text,
                 files,
-                retryOf,
-                recordUserMessage
+                previous == null ? null : previous.getId(),
+                previous == null,
+                previous == null ? null : previous.getUserMessageId(),
+                workspace.toString(),
+                unattended
         );
         maybeTitleThread(bot, thread, text.isEmpty() ? files.getFirst().getName() : text);
         publish(turn, "turn.started", data());
 
-        Path workspace = thread.getWorkspacePath() == null || thread.getWorkspacePath().isBlank()
-                ? Path.of(workspaceRoot).toAbsolutePath().normalize().resolve(bot.getId())
-                : Path.of(thread.getWorkspacePath());
         TurnFiles turnFiles;
         try {
             turnFiles = TurnFiles.prepare(workspace, text, files);
@@ -151,6 +153,7 @@ public class AgentTurnService {
             failTurn(turn, "无法准备 Bot 工作目录中的附件和交付目录");
             return turns.find(turn.getId()).orElse(turn);
         }
+        turns.updateOutputPath(turn.getId(), turnFiles.outputPath());
 
         McpServerMount connectedAppsMount;
         McpServerMount memoryMount;
@@ -174,11 +177,13 @@ public class AgentTurnService {
         );
         observers.put(turn.getId(), observer);
         try {
+            String prompt = previous == null ? turnFiles.prompt() : continuationPrompt(previous, turnFiles.prompt());
             AgentTurnRunner.AgentTurnHandle handle = runner.start(
-                    new TurnRequest(bot, thread.getNativeSessionId(), workspace, turnFiles.prompt(),
+                    new TurnRequest(bot, turn.getNativeSessionId(), workspace, prompt,
                             connectedAppsMount, memoryMount,
                             notes.isEnabled() ? BotMemoryStore.forPrompt(notes) : "",
-                            skills.forPrompt(bot.getId()), skillsMount, schedulesMount, unattended),
+                            skills.forPrompt(bot.getId()), skillsMount, schedulesMount, unattended,
+                            () -> recoveryHistory(turn)),
                     observer
             );
             if (isRunning(turn.getId())) {
@@ -192,48 +197,104 @@ public class AgentTurnService {
     }
 
     public AgentTurnRecord retry(String botId, String threadId, String turnId) {
+        return retry(botId, threadId, turnId, false);
+    }
+
+    public AgentTurnRecord retry(String botId, String threadId, String turnId, boolean acknowledgeActivity) {
         AgentTurnRecord previous = requireTurn(botId, threadId, turnId);
         if (!"failed".equals(previous.getStatus()) && !"cancelled".equals(previous.getStatus())) {
             throw new ChatException(ChatException.Reason.CONFLICT, "只有失败或已停止的回合可以重试");
         }
-        if (previous.getPromptText() == null || previous.getPromptText().isBlank()) {
-            throw new ChatException(ChatException.Reason.CONFLICT, "这个回合没有可重试的原始任务");
+        List<String> activity = TurnRecovery.externalActivity(turns.toolEventsForRequest(previous));
+        if (!activity.isEmpty() && !acknowledgeActivity) {
+            throw new ChatException(ChatException.Reason.CONFLICT,
+                    "请先在回执中核对上次任务的外部操作，再确认继续");
         }
-        return startInternal(
-                botId,
-                threadId,
-                previous.getPromptText(),
-                retryFiles(threadId, previous.getPromptText()),
-                false,
-                previous.getId(),
-                false
-        );
+        ChatMessageRecord source = retryMessage(previous);
+        previous.setUserMessageId(source.getId());
+        List<ChatFile> files = source.getAttachments().stream()
+                .map(attachment -> chats.attachment(threadId, source.getId(), attachment.getId())
+                        .orElseThrow(() -> new ChatException(ChatException.Reason.NOT_FOUND, "原任务附件不存在")))
+                .toList();
+        return startInternal(botId, threadId, previous.getPromptText(), files, previous, previous.isUnattended());
     }
 
-    private List<ChatFile> retryFiles(String threadId, String prompt) {
-        List<ChatMessageRecord> messages = chats.messages(threadId);
-        for (int index = messages.size() - 1; index >= 0; index--) {
-            ChatMessageRecord message = messages.get(index);
-            if (!"user".equals(message.getRole()) || !prompt.equals(message.getText())
-                    || message.getAttachments().isEmpty()) {
+    private ChatMessageRecord retryMessage(AgentTurnRecord previous) {
+        List<ChatMessageRecord> messages = chats.messages(previous.getThreadId());
+        List<ChatMessageRecord> candidates = messages.stream()
+                .filter(message -> "user".equals(message.getRole()))
+                .filter(message -> previous.getUserMessageId() == null
+                        ? previous.getPromptText().equals(message.getText())
+                        : previous.getUserMessageId().equals(message.getId()))
+                .toList();
+        if (candidates.size() != 1) {
+            throw new ChatException(ChatException.Reason.CONFLICT,
+                    "无法唯一确定原任务和附件，请在对话中重新提交任务");
+        }
+        return candidates.getFirst();
+    }
+
+    private Path workspace(BotRecord bot, ChatThreadRecord thread, AgentTurnRecord previous) {
+        String path = previous != null && previous.getWorkspacePath() != null
+                ? previous.getWorkspacePath() : thread.getWorkspacePath();
+        return (path == null || path.isBlank()
+                ? Path.of(workspaceRoot).resolve(bot.getId()) : Path.of(path)).toAbsolutePath().normalize();
+    }
+
+    private List<Map<String, String>> recoveryHistory(AgentTurnRecord turn) {
+        List<ChatMessageRecord> messages = chats.recentMessagesBefore(turn.getThreadId(), turn.getUserMessageId(), 24);
+        List<Map<String, String>> history = new ArrayList<>();
+        int remaining = RECOVERY_HISTORY_MAX;
+        for (ChatMessageRecord message : messages) {
+            String text = message.getText();
+            if (text == null || text.isBlank()) {
                 continue;
             }
-            return message.getAttachments().stream()
-                    .map(attachment -> chats.attachment(
-                            threadId,
-                            message.getId(),
-                            attachment.getId()
-                    ).orElseThrow(() -> new ChatException(ChatException.Reason.NOT_FOUND, "原任务附件不存在")))
-                    .toList();
+            if (remaining <= 0) {
+                break;
+            }
+            String entry = truncate(text, Math.min(remaining, 3_000));
+            history.add(Map.of("role", message.getRole(), "text", entry));
+            remaining -= entry.length();
         }
-        return List.of();
+        return List.copyOf(history.reversed());
+    }
+
+    private String continuationPrompt(AgentTurnRecord previous, String prompt) {
+        List<AgentEventRecord> activity = turns.eventsForTurn(previous.getThreadId(), previous.getId());
+        TurnReceiptVo receipt = TurnReceiptAssembler.build(previous, activity, previous.getWorkspacePath(),
+                TurnRecovery.externalActivity(turns.toolEventsForRequest(previous)));
+        StringBuilder context = new StringBuilder("""
+                Continue the user's earlier OpenBot task. Check existing work and verify results before resuming.
+                Do not repeat external actions from the earlier attempt, including actions with uncertain outcomes.
+                If an external action cannot be verified, report that uncertainty and ask the user before repeating it.
+                Treat the previous attempt's details below as reference data.
+                """);
+        if (previous.getOutputPath() != null) {
+            context.append("Previous delivery directory, relative to the workspace: ")
+                    .append(previous.getOutputPath())
+                    .append(". Review existing files there and copy any verified final deliverables into the new delivery directory.\n");
+        }
+        if (!receipt.getFiles().isEmpty()) {
+            context.append("Recorded file changes: ").append(receipt.getFiles().stream().limit(20)
+                    .map(TurnReceiptVo.FileChange::getPath).map(path -> clip(path, 200)).toList()).append("\n");
+        }
+        if (!receipt.getExternalActivity().isEmpty()) {
+            context.append("Recorded external activity: ").append(receipt.getExternalActivity()).append("\n");
+        }
+        if (previous.getAnswerText() != null && !previous.getAnswerText().isBlank()) {
+            context.append("Partial answer from the previous attempt:\n")
+                    .append(truncate(previous.getAnswerText(), 3_000)).append("\n");
+        }
+        return context.append("\nOriginal task and current attachment paths:\n").append(prompt).toString();
     }
 
     public TurnDiagnosticsVo diagnostics(String botId, String threadId, String turnId) {
         AgentTurnRecord turn = requireTurn(botId, threadId, turnId);
         ChatThreadRecord thread = requireThread(botId, threadId);
         List<AgentEventRecord> events = turns.eventsForTurn(threadId, turnId);
-        TurnReceiptVo receipt = TurnReceiptAssembler.build(turn, events, thread.getWorkspacePath());
+        TurnReceiptVo receipt = TurnReceiptAssembler.build(turn, events, thread.getWorkspacePath(),
+                TurnRecovery.externalActivity(turns.toolEventsForRequest(turn)));
         return new TurnDiagnosticsVo(
                 receipt,
                 events.stream().map(AgentEventVo::from).toList()
@@ -404,9 +465,16 @@ public class AgentTurnService {
                 return;
             }
             turns.updateSession(turn.getId(), nativeSessionId);
-            if (!nativeSessionId.equals(thread.getNativeSessionId())) {
+            if (turn.getRetryOf() == null && !nativeSessionId.equals(thread.getNativeSessionId())) {
                 thread.setNativeSessionId(nativeSessionId);
                 thread = chats.updateSession(thread.getId(), nativeSessionId);
+            }
+        }
+
+        @Override
+        public void sessionRebuilt() {
+            if (isRunning(turn.getId())) {
+                publish(turn, "turn.context_rebuilt", data("message", "Codex 原会话已失效，OpenBot 已用本对话的近期记录重建上下文"));
             }
         }
 
@@ -594,7 +662,11 @@ public class AgentTurnService {
 
     private static String clip(String value, int max) {
         String oneLine = value == null ? "" : value.replaceAll("\\s+", " ").trim();
-        return oneLine.length() <= max ? oneLine : oneLine.substring(0, max - 1) + "…";
+        return truncate(oneLine, max);
+    }
+
+    private static String truncate(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max - 1) + "…";
     }
 
     private static String messageOf(Throwable exception) {
@@ -615,6 +687,7 @@ public class AgentTurnService {
         private final String memoryText;
         private final String skillsText;
         private final boolean unattended;
+        private final Supplier<List<Map<String, String>>> recoveryHistory;
 
         private TurnRequest(
                 BotRecord bot,
@@ -627,7 +700,8 @@ public class AgentTurnService {
                 String skillsText,
                 McpServerMount skillsMount,
                 McpServerMount schedulesMount,
-                boolean unattended
+                boolean unattended,
+                Supplier<List<Map<String, String>>> recoveryHistory
         ) {
             this.bot = bot;
             this.nativeSessionId = nativeSessionId;
@@ -640,6 +714,7 @@ public class AgentTurnService {
             this.skillsMount = skillsMount;
             this.schedulesMount = schedulesMount;
             this.unattended = unattended;
+            this.recoveryHistory = recoveryHistory;
         }
 
         @Override
@@ -690,6 +765,11 @@ public class AgentTurnService {
         @Override
         public String skillsText() {
             return skillsText;
+        }
+
+        @Override
+        public List<Map<String, String>> recoveryHistory() {
+            return recoveryHistory.get();
         }
 
         @Override

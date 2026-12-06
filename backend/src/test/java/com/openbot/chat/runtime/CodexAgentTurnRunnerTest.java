@@ -30,15 +30,17 @@ class CodexAgentTurnRunnerTest {
 
     @ParameterizedTest
     @CsvSource({
-            "false,true,Prefer a short weekly report.,true,true",
-            "true,true,Use actual payments in the weekly report.,true,true",
-            "true,true,'',true,true",
-            "true,false,'',true,true",
-            "true,true,Use actual payments in the weekly report.,false,true",
-            "true,true,'',true,false"
+            "false,true,Prefer a short weekly report.,true,true,false",
+            "true,true,Use actual payments in the weekly report.,true,true,false",
+            "true,true,'',true,true,false",
+            "true,false,'',true,true,false",
+            "true,true,Use actual payments in the weekly report.,false,true,false",
+            "true,true,'',true,false,false",
+            "true,true,Current Bot memory.,true,true,true"
     })
     void sendsCurrentMemoryInsideConfirmedSandboxAndRejectsEscalation(
-            boolean resume, boolean memoryEnabled, String expectedNotes, boolean confirmProfile, boolean applyMcpOverride
+            boolean resume, boolean memoryEnabled, String expectedNotes, boolean confirmProfile,
+            boolean applyMcpOverride, boolean loseSession
     ) throws Exception {
         Path cli = temp.resolve("fake-codex");
         Files.writeString(cli, """
@@ -71,6 +73,10 @@ class CodexAgentTurnRunnerTest {
                             "mcp_servers": {"inherited": {"enabled": Path("mcp-override-ignored").exists()},
                                             "personal-http": {"enabled": False}}}}})
                     elif method in ("thread/start", "thread/resume"):
+                        if method == "thread/resume" and Path("missing-session").exists():
+                            send({"jsonrpc": "2.0", "id": request_id,
+                                  "error": {"code": -32602, "message": "thread not found"}})
+                            continue
                         params = request["params"]
                         Path("thread-request.json").write_text(json.dumps(request))
                         profile = params["permissions"]
@@ -132,6 +138,9 @@ class CodexAgentTurnRunnerTest {
         if (!applyMcpOverride) {
             Files.createFile(workspace.resolve("mcp-override-ignored"));
         }
+        if (loseSession) {
+            Files.createFile(workspace.resolve("missing-session"));
+        }
         AgentTurnRunner.AgentTurnHandle handle = runner.start(
                 new Request(workspace, "请检查目录", resume ? "session-1" : null, memoryEnabled, expectedNotes),
                 observer
@@ -153,8 +162,8 @@ class CodexAgentTurnRunnerTest {
         assertThat(observer.failure).isNull();
         assertThat(observer.approval.getCount()).isEqualTo(1);
         JsonNode threadRequest = json.readTree(workspace.resolve("thread-request.json").toFile());
-        assertThat(threadRequest.path("method").asText()).isEqualTo(resume ? "thread/resume" : "thread/start");
-        if (resume) {
+        assertThat(threadRequest.path("method").asText()).isEqualTo(resume && !loseSession ? "thread/resume" : "thread/start");
+        if (resume && !loseSession) {
             assertThat(threadRequest.path("params").path("threadId").asText()).isEqualTo("session-1");
         }
         assertThat(threadRequest.path("params").path("developerInstructions").asText())
@@ -163,6 +172,12 @@ class CodexAgentTurnRunnerTest {
         assertThat(turnRequest.path("params").path("threadId").asText()).isEqualTo("session-1");
         String input = turnRequest.path("params").path("input").path(0).path("text").asText();
         assertThat(input).contains("replacing all earlier OpenBot memory snapshots").endsWith("User request:\n请检查目录");
+        assertThat(observer.sessionRebuilt).isEqualTo(loseSession);
+        if (loseSession) {
+            assertThat(input).contains("Earlier messages from this OpenBot conversation", "Earlier user task");
+        } else if (resume) {
+            assertThat(input).doesNotContain("Earlier user task");
+        }
         JsonNode snapshot = json.readTree(input.lines().skip(1).findFirst().orElseThrow());
         assertThat(snapshot.path("enabled").asBoolean()).isEqualTo(memoryEnabled);
         assertThat(snapshot.path("notes").asText()).isEqualTo(expectedNotes);
@@ -227,6 +242,11 @@ class CodexAgentTurnRunnerTest {
         }
 
         @Override
+        public List<Map<String, String>> recoveryHistory() {
+            return List.of(Map.of("role", "user", "text", "Earlier user task"));
+        }
+
+        @Override
         public String memoryText() {
             return notes;
         }
@@ -240,6 +260,12 @@ class CodexAgentTurnRunnerTest {
         private final List<String> deltas = new ArrayList<>();
         private Map<String, Object> usage;
         private volatile String sessionId;
+        private boolean sessionRebuilt;
+
+        @Override
+        public void sessionRebuilt() {
+            sessionRebuilt = true;
+        }
         private volatile String finalText;
         private volatile String failure;
 

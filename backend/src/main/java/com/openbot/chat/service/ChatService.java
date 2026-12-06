@@ -62,11 +62,19 @@ public class ChatService {
         List<AgentEventRecord> events = turns.visibleEvents(thread.getId());
         Map<String, List<AgentEventRecord>> eventsByTurn = events.stream()
                 .collect(Collectors.groupingBy(AgentEventRecord::getTurnId));
-        List<TurnReceiptVo> receipts = turns.turnsForThread(thread.getId()).stream()
+        List<AgentTurnRecord> conversationTurns = turns.turnsForThread(thread.getId());
+        Map<String, List<String>> activityByRequest = conversationTurns.stream()
+                .collect(Collectors.groupingBy(TurnRecovery::requestId, Collectors.collectingAndThen(
+                        Collectors.flatMapping(turn -> eventsByTurn.getOrDefault(turn.getId(), List.of()).stream(),
+                                Collectors.toList()),
+                        TurnRecovery::externalActivity
+                )));
+        List<TurnReceiptVo> receipts = conversationTurns.stream()
                 .map(turn -> TurnReceiptAssembler.build(
                         turn,
                         eventsByTurn.getOrDefault(turn.getId(), List.of()),
-                        thread.getWorkspacePath()
+                        thread.getWorkspacePath(),
+                        activityByRequest.get(TurnRecovery.requestId(turn))
                 ))
                 .toList();
         return new ChatThreadDto(

@@ -199,22 +199,16 @@ public class ScheduledTaskRepository {
         }
     }
 
-    public void deleteForBot(String botId) {
-        try (Connection connection = open()) {
-            connection.setAutoCommit(false);
-            try (PreparedStatement runs = connection.prepareStatement(
-                    "DELETE FROM schedule_runs WHERE bot_id = ?")) {
-                runs.setString(1, botId);
-                runs.executeUpdate();
-            }
-            try (PreparedStatement tasks = connection.prepareStatement(
-                    "DELETE FROM scheduled_tasks WHERE bot_id = ?")) {
-                tasks.setString(1, botId);
-                tasks.executeUpdate();
-            }
-            connection.commit();
-        } catch (SQLException exception) {
-            throw failure(exception);
+    public void deleteForBot(Connection connection, String botId) throws SQLException {
+        try (PreparedStatement runs = connection.prepareStatement(
+                "DELETE FROM schedule_runs WHERE bot_id = ?")) {
+            runs.setString(1, botId);
+            runs.executeUpdate();
+        }
+        try (PreparedStatement tasks = connection.prepareStatement(
+                "DELETE FROM scheduled_tasks WHERE bot_id = ?")) {
+            tasks.setString(1, botId);
+            tasks.executeUpdate();
         }
     }
 

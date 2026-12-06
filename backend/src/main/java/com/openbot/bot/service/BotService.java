@@ -1,5 +1,8 @@
 package com.openbot.bot.service;
 
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -12,7 +15,13 @@ import com.openbot.bot.domain.BotException;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.dto.CreateBotDto;
 import com.openbot.bot.dto.UpdateBotDto;
+import com.openbot.bot.repository.BotMemoryStore;
 import com.openbot.bot.repository.BotRepository;
+import com.openbot.chat.repository.ChatRepository;
+import com.openbot.common.persistence.SqliteConnections;
+import com.openbot.schedule.repository.ScheduledTaskRepository;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
@@ -20,32 +29,50 @@ import org.springframework.stereotype.Service;
 @Service
 public class BotService {
 
-    private final BotRepository bots;
-    private final AiProviderService aiProviders;
+    private static final String DEFAULT_AVATAR = "🤖";
+    private static final String DEFAULT_COLOR = "#e7ebf7";
 
-    public BotService(BotRepository bots, AiProviderService aiProviders) {
-        this.bots = bots;
+    private final String databaseUrl;
+    private final BotRepository botRepository;
+    private final AiProviderService aiProviders;
+    private final ChatRepository chats;
+    private final ScheduledTaskRepository schedules;
+    private final BotMemoryStore memory;
+
+    public BotService(
+            @Value("${openbot.database-file:${user.home}/.openbot/openbot.db}") String databaseFile,
+            BotRepository botRepository,
+            AiProviderService aiProviders,
+            ChatRepository chats,
+            ScheduledTaskRepository schedules,
+            BotMemoryStore memory
+    ) {
+        this.databaseUrl = "jdbc:sqlite:" + Path.of(databaseFile).toAbsolutePath().normalize();
+        this.botRepository = botRepository;
         this.aiProviders = aiProviders;
+        this.chats = chats;
+        this.schedules = schedules;
+        this.memory = memory;
         aiProviders.onProviderReady(this::fillUnsetBindings);
     }
 
     public List<BotRecord> list() {
-        return bots.findAll();
+        return botRepository.findAll();
     }
 
     public BotRecord get(String id) {
-        return bots.find(id)
+        return botRepository.find(id)
                 .orElseThrow(() -> new BotException(BotException.Reason.NOT_FOUND, "Bot 不存在"));
     }
 
     public BotRecord create(CreateBotDto body) {
-        String name = name(body.getName());
-        String description = description(body.getDescription(), "");
-        String soul = soul(body.getSoul());
-        String avatar = avatar(body.getAvatar());
-        String color = color(body.getColor());
-        String requestedProvider = trimToNull(body.getAiProviderId());
-        String requestedModel = trimToNull(body.getAiModel());
+        String name = StringUtils.trimToEmpty(body.getName());
+        String description = StringUtils.trimToEmpty(body.getDescription());
+        String soul = StringUtils.defaultString(body.getSoul());
+        String avatar = StringUtils.defaultIfBlank(body.getAvatar(), DEFAULT_AVATAR).trim();
+        String color = StringUtils.defaultIfBlank(body.getColor(), DEFAULT_COLOR).trim();
+        String requestedProvider = StringUtils.trimToNull(body.getAiProviderId());
+        String requestedModel = StringUtils.trimToNull(body.getAiModel());
         ModelBinding binding = requestedProvider == null && requestedModel == null
                 ? defaultBinding()
                 : binding(requestedProvider, requestedModel);
@@ -53,7 +80,7 @@ public class BotService {
             binding = new ModelBinding(null, null);
         }
         long now = System.currentTimeMillis();
-        return bots.create(new BotRecord(
+        return botRepository.create(new BotRecord(
                 UUID.randomUUID().toString(),
                 name,
                 description,
@@ -72,11 +99,15 @@ public class BotService {
 
     public BotRecord update(String id, UpdateBotDto body) {
         BotRecord current = get(id);
-        if (body.isNameSpecified()) current.setName(name(body.getName()));
-        if (body.isDescriptionSpecified()) current.setDescription(description(body.getDescription(), ""));
-        if (body.isSoulSpecified()) current.setSoul(soul(body.getSoul()));
-        if (body.isAvatarSpecified()) current.setAvatar(avatar(body.getAvatar()));
-        if (body.isColorSpecified()) current.setColor(color(body.getColor()));
+        if (body.isNameSpecified()) current.setName(StringUtils.trimToEmpty(body.getName()));
+        if (body.isDescriptionSpecified()) current.setDescription(StringUtils.trimToEmpty(body.getDescription()));
+        if (body.isSoulSpecified()) current.setSoul(StringUtils.defaultString(body.getSoul()));
+        if (body.isAvatarSpecified()) {
+            current.setAvatar(StringUtils.defaultIfBlank(body.getAvatar(), DEFAULT_AVATAR).trim());
+        }
+        if (body.isColorSpecified()) {
+            current.setColor(StringUtils.defaultIfBlank(body.getColor(), DEFAULT_COLOR).trim());
+        }
         if (body.isModelSpecified()) {
             ModelBinding binding = binding(body.getAiProviderId(), body.getAiModel());
             current.setAiProviderId(binding.providerId());
@@ -92,12 +123,39 @@ public class BotService {
             current.setConnectorScopes(connectorScopes(body.getConnectorScopes()));
         }
         current.setUpdatedAt(System.currentTimeMillis());
-        return bots.update(current);
+        return botRepository.update(current);
     }
 
-    public void delete(String id) {
-        if (!bots.delete(id)) {
-            throw new BotException(BotException.Reason.NOT_FOUND, "Bot 不存在");
+    public void delete(String botId) {
+        deleteDatabaseRecords(botId);
+        memory.delete(botId);
+        botRepository.completeMemoryDeletion(botId);
+    }
+
+    private void deleteDatabaseRecords(String botId) {
+        try (Connection connection = SqliteConnections.open(databaseUrl)) {
+            connection.setAutoCommit(false);
+            try {
+                if (botRepository.delete(connection, botId)) {
+                    schedules.deleteForBot(connection, botId);
+                    chats.deleteForBot(connection, botId);
+                    botRepository.queueMemoryDeletion(connection, botId);
+                } else if (!botRepository.hasPendingMemoryDeletion(connection, botId)) {
+                    throw new BotException(BotException.Reason.NOT_FOUND, "Bot 不存在");
+                }
+                connection.commit();
+            } catch (SQLException | RuntimeException exception) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackFailure) {
+                    exception.addSuppressed(rollbackFailure);
+                }
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            BotException failure = new BotException(BotException.Reason.INTERNAL, "无法删除 Bot：" + exception.getMessage());
+            failure.initCause(exception);
+            throw failure;
         }
     }
 
@@ -112,14 +170,15 @@ public class BotService {
             return 0;
         }
         int changed = 0;
-        for (BotRecord bot : bots.findAll()) {
-            if (trimToNull(bot.getAiProviderId()) != null || trimToNull(bot.getAiModel()) != null) {
+        for (BotRecord bot : botRepository.findAll()) {
+            if (StringUtils.trimToNull(bot.getAiProviderId()) != null
+                    || StringUtils.trimToNull(bot.getAiModel()) != null) {
                 continue;
             }
             bot.setAiProviderId(defaultBinding.providerId());
             bot.setAiModel(defaultBinding.model());
             bot.setUpdatedAt(System.currentTimeMillis());
-            bots.update(bot);
+            botRepository.update(bot);
             changed++;
         }
         return changed;
@@ -139,8 +198,8 @@ public class BotService {
     }
 
     private ModelBinding binding(String rawProviderId, String rawModel) {
-        String providerId = trimToNull(rawProviderId);
-        String model = trimToNull(rawModel);
+        String providerId = StringUtils.trimToNull(rawProviderId);
+        String model = StringUtils.trimToNull(rawModel);
         if (providerId == null && model == null) {
             return new ModelBinding(null, null);
         }
@@ -164,35 +223,6 @@ public class BotService {
                 .orElseThrow(() -> new BotException(BotException.Reason.BAD_REQUEST,
                         "所选模型不属于这个 AI 提供方"));
         return new ModelBinding(providerId, selected.getId());
-    }
-
-    private String name(String raw) {
-        String value = raw == null ? "" : raw.trim();
-        return value;
-    }
-
-    private String description(String raw, String fallback) {
-        String value = raw == null ? fallback : raw.trim();
-        return value;
-    }
-
-    private String soul(String raw) {
-        return raw == null ? "" : raw;
-    }
-
-    private String avatar(String raw) {
-        String value = raw == null || raw.isBlank() ? "🤖" : raw.trim();
-        return value;
-    }
-
-    private String color(String raw) {
-        String value = raw == null || raw.isBlank() ? "#e7ebf7" : raw.trim();
-        return value;
-    }
-
-    private String trimToNull(String raw) {
-        String value = raw == null ? "" : raw.trim();
-        return value.isEmpty() ? null : value;
     }
 
     private Map<String, String> connectorScopes(Map<String, String> raw) {

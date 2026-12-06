@@ -22,7 +22,10 @@ import com.openbot.bot.domain.BotException;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.dto.CreateBotDto;
 import com.openbot.bot.dto.UpdateBotDto;
+import com.openbot.bot.repository.BotMemoryStore;
 import com.openbot.bot.repository.BotRepository;
+import com.openbot.chat.repository.ChatRepository;
+import com.openbot.schedule.repository.ScheduledTaskRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -34,10 +37,9 @@ class BotServiceTest {
     @Test
     void seedAndPersistBotModelSelection() {
         String database = temp.resolve("openbot.db").toString();
-        BotRepository repository = new BotRepository(database);
         AiProviderService ai = mock(AiProviderService.class);
         when(ai.describe(true)).thenReturn(providerList("ready", "gpt-6.2-sol"));
-        BotService service = new BotService(repository, ai);
+        BotService service = botService(database, ai);
 
         assertThat(service.list()).extracting(BotRecord::getId).containsExactly("frontend", "backend");
 
@@ -46,7 +48,7 @@ class BotServiceTest {
         patch.setAiModel("gpt-6.2-sol");
         service.update("frontend", patch);
 
-        BotService reopened = new BotService(new BotRepository(database), ai);
+        BotService reopened = botService(database, ai);
         BotRecord saved = reopened.get("frontend");
         assertThat(saved.getAiProviderId()).isEqualTo("codex");
         assertThat(saved.getAiModel()).isEqualTo("gpt-6.2-sol");
@@ -54,12 +56,12 @@ class BotServiceTest {
 
     @Test
     void rejectsProviderThatIsNotReadyOrModelFromAnotherProvider() {
-        BotService service = new BotService(
-                new BotRepository(temp.resolve("openbot.db").toString()),
+        BotService service = botService(
+                temp.resolve("openbot.db").toString(),
                 mock(AiProviderService.class)
         );
         AiProviderService ai = mock(AiProviderService.class);
-        BotService checked = new BotService(new BotRepository(temp.resolve("checked.db").toString()), ai);
+        BotService checked = botService(temp.resolve("checked.db").toString(), ai);
 
         when(ai.describe(true)).thenReturn(providerList("needs-sign-in", "gpt-6.2-sol"));
         UpdateBotDto notReady = new UpdateBotDto();
@@ -84,10 +86,7 @@ class BotServiceTest {
     void newAndUnconfiguredBotsUseTheDefaultReadyProvider() {
         AiProviderService ai = mock(AiProviderService.class);
         when(ai.describe(false)).thenReturn(providerList("ready", "gpt-6.2-sol"));
-        BotService service = new BotService(
-                new BotRepository(temp.resolve("openbot.db").toString()),
-                ai
-        );
+        BotService service = botService(temp.resolve("openbot.db").toString(), ai);
 
         CreateBotDto create = new CreateBotDto();
         create.setName("自动配置 Bot");
@@ -106,10 +105,7 @@ class BotServiceTest {
     void repositoryValidationStillRejectsInvalidDomainDataFromInternalCalls() {
         AiProviderService ai = mock(AiProviderService.class);
         when(ai.describe(false)).thenReturn(providerList("ready", "gpt-6.2-sol"));
-        BotService service = new BotService(
-                new BotRepository(temp.resolve("domain-validation.db").toString()),
-                ai
-        );
+        BotService service = botService(temp.resolve("domain-validation.db").toString(), ai);
         CreateBotDto invalid = new CreateBotDto();
         invalid.setName(" ");
 
@@ -122,7 +118,7 @@ class BotServiceTest {
     void persistsPerBotConnectedAppPermissions() {
         String database = temp.resolve("connectors.db").toString();
         AiProviderService ai = mock(AiProviderService.class);
-        BotService service = new BotService(new BotRepository(database), ai);
+        BotService service = botService(database, ai);
         UpdateBotDto patch = new UpdateBotDto();
         patch.setConnectedAppsEnabled(true);
         patch.setConnectorScopes(Map.of("gmail", "read", "github", "write"));
@@ -133,7 +129,7 @@ class BotServiceTest {
         assertThat(updated.getConnectorScopes())
                 .containsExactlyInAnyOrderEntriesOf(Map.of("gmail", "read", "github", "write"));
 
-        BotRecord reopened = new BotService(new BotRepository(database), ai).get("frontend");
+        BotRecord reopened = botService(database, ai).get("frontend");
         assertThat(reopened.isConnectedAppsEnabled()).isTrue();
         assertThat(reopened.getConnectorScopes())
                 .containsExactlyInAnyOrderEntriesOf(Map.of("gmail", "read", "github", "write"));
@@ -175,10 +171,7 @@ class BotServiceTest {
     @Test
     void persistsBotSoulWithoutChangingLegacyDescription() {
         String database = temp.resolve("soul.db").toString();
-        BotService service = new BotService(
-                new BotRepository(database),
-                mock(AiProviderService.class)
-        );
+        BotService service = botService(database, mock(AiProviderService.class));
         String soul = """
                 你是一名注重可维护性的后端工程师。
                 修改前先阅读现有实现，完成后运行相关测试。
@@ -191,11 +184,13 @@ class BotServiceTest {
         assertThat(updated.getSoul()).isEqualTo(soul);
         assertThat(updated.getDescription())
                 .isEqualTo("帮助设计页面、改进交互和排查前端问题。");
-        BotRecord reopened = new BotService(
-                new BotRepository(database),
-                mock(AiProviderService.class)
-        ).get("frontend");
+        BotRecord reopened = botService(database, mock(AiProviderService.class)).get("frontend");
         assertThat(reopened.getSoul()).isEqualTo(soul);
+    }
+
+    private BotService botService(String database, AiProviderService ai) {
+        return new BotService(database, new BotRepository(database), ai, mock(ChatRepository.class),
+                mock(ScheduledTaskRepository.class), mock(BotMemoryStore.class));
     }
 
     private AiProviderListDto providerList(String state, String model) {
