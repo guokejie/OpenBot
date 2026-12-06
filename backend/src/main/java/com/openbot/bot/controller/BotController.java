@@ -9,6 +9,7 @@ import com.openbot.bot.service.BotService;
 import com.openbot.bot.vo.BotVo;
 import com.openbot.chat.repository.ChatRepository;
 import com.openbot.common.ApiResponse;
+import com.openbot.schedule.repository.ScheduledTaskRepository;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -28,11 +29,18 @@ public class BotController {
     private final BotService bots;
     private final ChatRepository chats;
     private final BotMemoryStore memory;
+    private final ScheduledTaskRepository schedules;
 
-    public BotController(BotService bots, ChatRepository chats, BotMemoryStore memory) {
+    public BotController(
+            BotService bots,
+            ChatRepository chats,
+            BotMemoryStore memory,
+            ScheduledTaskRepository schedules
+    ) {
         this.bots = bots;
         this.chats = chats;
         this.memory = memory;
+        this.schedules = schedules;
     }
 
     @GetMapping
@@ -63,6 +71,7 @@ public class BotController {
     @DeleteMapping("/{id}")
     public ApiResponse<Boolean> delete(@PathVariable String id) {
         bots.delete(id);
+        schedules.deleteForBot(id);
         chats.deleteForBot(id);
         memory.delete(id);
         return ApiResponse.success(true);

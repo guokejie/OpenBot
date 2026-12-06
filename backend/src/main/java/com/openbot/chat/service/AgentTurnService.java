@@ -14,7 +14,10 @@ import com.openbot.ai.service.AiProviderService;
 import com.openbot.bot.domain.BotMemory;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.repository.BotMemoryStore;
+import com.openbot.bot.repository.BotSkillStore;
 import com.openbot.bot.service.BotMemoryTool;
+import com.openbot.bot.service.BotSkillTool;
+import com.openbot.bot.memory.MemoryCaptureService;
 import com.openbot.bot.service.BotService;
 import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.AgentQuestion;
@@ -31,6 +34,7 @@ import com.openbot.chat.vo.TurnDiagnosticsVo;
 import com.openbot.chat.vo.TurnReceiptVo;
 import com.openbot.chat.vo.AgentEventVo;
 import com.openbot.connect.runtime.ConnectedAppsRuntimeService;
+import com.openbot.schedule.service.ScheduledTaskTool;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -49,7 +53,11 @@ public class AgentTurnService {
     private final AgentTurnRunner runner;
     private final ConnectedAppsRuntimeService connectedApps;
     private final BotMemoryStore memory;
+    private final BotSkillStore skills;
     private final BotMemoryTool memoryTool;
+    private final BotSkillTool skillTool;
+    private final ScheduledTaskTool scheduleTool;
+    private final MemoryCaptureService memoryCapture;
     private final String workspaceRoot;
     private final Map<String, AgentTurnRunner.AgentTurnHandle> running = new ConcurrentHashMap<>();
     private final Map<String, TurnObserver> observers = new ConcurrentHashMap<>();
@@ -63,7 +71,11 @@ public class AgentTurnService {
             AgentTurnRunner runner,
             ConnectedAppsRuntimeService connectedApps,
             BotMemoryStore memory,
+            BotSkillStore skills,
             BotMemoryTool memoryTool,
+            BotSkillTool skillTool,
+            ScheduledTaskTool scheduleTool,
+            MemoryCaptureService memoryCapture,
             @Value("${openbot.workspace-root:${user.home}/.openbot/workspaces}") String workspaceRoot
     ) {
         this.bots = bots;
@@ -74,7 +86,11 @@ public class AgentTurnService {
         this.runner = runner;
         this.connectedApps = connectedApps;
         this.memory = memory;
+        this.skills = skills;
         this.memoryTool = memoryTool;
+        this.skillTool = skillTool;
+        this.scheduleTool = scheduleTool;
+        this.memoryCapture = memoryCapture;
         this.workspaceRoot = workspaceRoot;
     }
 
@@ -83,7 +99,11 @@ public class AgentTurnService {
     }
 
     public AgentTurnRecord start(String botId, String threadId, String rawText, List<MultipartFile> uploads) {
-        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), true, null);
+        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), true, null, false);
+    }
+
+    public AgentTurnRecord startAutomation(String botId, String threadId, String rawText) {
+        return startInternal(botId, threadId, rawText, List.of(), true, null, true);
     }
 
     private AgentTurnRecord startInternal(
@@ -92,7 +112,8 @@ public class AgentTurnService {
             String rawText,
             List<ChatFile> files,
             boolean recordUserMessage,
-            String retryOf
+            String retryOf,
+            boolean unattended
     ) {
         String text = rawText == null ? "" : rawText.trim();
         if (text.isEmpty() && (files == null || files.isEmpty())) {
@@ -133,23 +154,31 @@ public class AgentTurnService {
 
         McpServerMount connectedAppsMount;
         McpServerMount memoryMount;
+        McpServerMount skillsMount;
+        McpServerMount schedulesMount;
         BotMemory notes;
         try {
             notes = memory.forTurn(bot.getId());
             connectedAppsMount = connectedApps.open(bot);
             memoryMount = notes.isEnabled() ? memoryTool.open(bot.getId(), () -> isRunning(turn.getId())) : null;
+            skillsMount = skillTool.open(bot.getId(), () -> isRunning(turn.getId()));
+            schedulesMount = scheduleTool.open(bot.getId(), () -> isRunning(turn.getId()));
         } catch (RuntimeException exception) {
             turnFiles.removeEmptyOutput();
             failTurn(turn, messageOf(exception));
             return turns.find(turn.getId()).orElse(turn);
         }
 
-        TurnObserver observer = new TurnObserver(turn, thread, connectedAppsMount, memoryMount, turnFiles);
+        TurnObserver observer = new TurnObserver(
+                turn, thread, connectedAppsMount, memoryMount, skillsMount, schedulesMount, turnFiles
+        );
         observers.put(turn.getId(), observer);
         try {
             AgentTurnRunner.AgentTurnHandle handle = runner.start(
                     new TurnRequest(bot, thread.getNativeSessionId(), workspace, turnFiles.prompt(),
-                            connectedAppsMount, memoryMount, notes.isEnabled() ? BotMemoryStore.forPrompt(notes) : ""),
+                            connectedAppsMount, memoryMount,
+                            notes.isEnabled() ? BotMemoryStore.forPrompt(notes) : "",
+                            skills.forPrompt(bot.getId()), skillsMount, schedulesMount, unattended),
                     observer
             );
             if (isRunning(turn.getId())) {
@@ -176,7 +205,8 @@ public class AgentTurnService {
                 previous.getPromptText(),
                 retryFiles(threadId, previous.getPromptText()),
                 false,
-                previous.getId()
+                previous.getId(),
+                false
         );
     }
 
@@ -342,6 +372,8 @@ public class AgentTurnService {
         private final AgentTurnRecord turn;
         private final McpServerMount connectedAppsMount;
         private final McpServerMount memoryMount;
+        private final McpServerMount skillsMount;
+        private final McpServerMount schedulesMount;
         private final TurnFiles files;
         private ChatThreadRecord thread;
         private volatile String finalText;
@@ -353,12 +385,16 @@ public class AgentTurnService {
                 ChatThreadRecord thread,
                 McpServerMount connectedAppsMount,
                 McpServerMount memoryMount,
+                McpServerMount skillsMount,
+                McpServerMount schedulesMount,
                 TurnFiles files
         ) {
             this.turn = turn;
             this.thread = thread;
             this.connectedAppsMount = connectedAppsMount;
             this.memoryMount = memoryMount;
+            this.skillsMount = skillsMount;
+            this.schedulesMount = schedulesMount;
             this.files = files;
         }
 
@@ -487,6 +523,14 @@ public class AgentTurnService {
                 String text = answer == null ? "" : answer;
                 if (turns.settle(turn, "completed", null, text, delivered)) {
                     running.remove(turn.getId());
+                    memoryCapture.noteTurn(
+                            thread.getBotId(),
+                            thread.getId(),
+                            thread.getTitle(),
+                            turn.getPromptText(),
+                            text,
+                            turn.getId()
+                    );
                     publish(turn, "turn.completed", data(
                             "files",
                             delivered.stream()
@@ -523,6 +567,8 @@ public class AgentTurnService {
             if (resourcesClosed.compareAndSet(false, true)) {
                 observers.remove(turn.getId());
                 memoryTool.close(memoryMount);
+                skillTool.close(skillsMount);
+                scheduleTool.close(schedulesMount);
                 connectedApps.close(connectedAppsMount);
                 files.removeEmptyOutput();
             }
@@ -564,7 +610,11 @@ public class AgentTurnService {
         private final String prompt;
         private final McpServerMount connectedAppsMount;
         private final McpServerMount memoryMount;
+        private final McpServerMount skillsMount;
+        private final McpServerMount schedulesMount;
         private final String memoryText;
+        private final String skillsText;
+        private final boolean unattended;
 
         private TurnRequest(
                 BotRecord bot,
@@ -573,7 +623,11 @@ public class AgentTurnService {
                 String prompt,
                 McpServerMount connectedAppsMount,
                 McpServerMount memoryMount,
-                String memoryText
+                String memoryText,
+                String skillsText,
+                McpServerMount skillsMount,
+                McpServerMount schedulesMount,
+                boolean unattended
         ) {
             this.bot = bot;
             this.nativeSessionId = nativeSessionId;
@@ -582,6 +636,10 @@ public class AgentTurnService {
             this.connectedAppsMount = connectedAppsMount;
             this.memoryMount = memoryMount;
             this.memoryText = memoryText;
+            this.skillsText = skillsText;
+            this.skillsMount = skillsMount;
+            this.schedulesMount = schedulesMount;
+            this.unattended = unattended;
         }
 
         @Override
@@ -615,8 +673,28 @@ public class AgentTurnService {
         }
 
         @Override
+        public McpServerMount skillsTool() {
+            return skillsMount;
+        }
+
+        @Override
+        public McpServerMount schedulesTool() {
+            return schedulesMount;
+        }
+
+        @Override
         public String memoryText() {
             return memoryText;
+        }
+
+        @Override
+        public String skillsText() {
+            return skillsText;
+        }
+
+        @Override
+        public boolean unattended() {
+            return unattended;
         }
     }
 }

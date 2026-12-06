@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.repository.BotMemoryStore;
 import com.openbot.bot.repository.BotRepository;
+import com.openbot.bot.repository.BotSkillStore;
 import com.openbot.bot.service.BotService;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.chat.repository.AgentTurnRepository;
@@ -40,7 +41,16 @@ class SearchServiceTest {
         ChatThreadRecord thread = chats.createThread("bot-1", "Release Plan", null);
         turns.create("turn-1", thread.getId(), null, System.currentTimeMillis(), "检查 release plan", List.of());
 
-        SearchService search = new SearchService(bots, chats, memory);
+        BotSkillStore skills = new BotSkillStore(temp.resolve("skills").toString());
+        skills.save(
+                "bot-1",
+                "deployment-checklist",
+                "---\nname: deployment-checklist\ndescription: 检查部署\n---\n\n# 部署清单\n\n上线前确认数据库备份。\n",
+                true,
+                null,
+                "test"
+        );
+        SearchService search = new SearchService(bots, chats, memory, skills);
 
         assertThat(search.search("release"))
                 .extracting(hit -> hit.getType())
@@ -48,5 +58,8 @@ class SearchServiceTest {
         assertThat(search.search("实收"))
                 .extracting(hit -> hit.getType())
                 .containsExactly("memory");
+        assertThat(search.search("数据库备份"))
+                .extracting(hit -> hit.getType())
+                .contains("skill");
     }
 }

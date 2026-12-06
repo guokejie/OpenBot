@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react'
 import BotAvatar from './BotAvatar'
 import BotConnectedAppsSettings from './BotConnectedAppsSettings'
 import BotSoulSettings from './BotSoulSettings'
-import BotMemorySettings from './BotMemorySettings'
 import { apiRequest, errorMessage } from './apiRequest'
 import type { AiProvider } from './AiProviderSettings'
 import type { Bot } from './useBots'
@@ -143,7 +142,6 @@ export default function BotSettingsPanel({
       </div>
 
       <BotSoulSettings bot={bot} onBotUpdated={onBotUpdated} />
-      <BotMemorySettings key={bot.id} botId={bot.id} />
 
       <section className="mt-5 rounded-xl border border-[#dfded7] bg-[#fffefa]">
         <div className="border-b border-[#ecebe5] px-4 py-3.5">
