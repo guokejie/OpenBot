@@ -19,6 +19,7 @@ import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.common.persistence.SqliteConnections;
 import com.openbot.common.validation.DomainValidation;
+import com.openbot.search.domain.SearchHit;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 
@@ -277,6 +278,92 @@ public class ChatRepository {
         }
     }
 
+    public List<SearchHit> searchMessages(String query, int limit) {
+        String sql = """
+                SELECT m.id AS message_id, m.role, m.text, m.created_at,
+                       t.id AS thread_id, t.title AS thread_title,
+                       t.bot_id, b.name AS bot_name
+                FROM messages m
+                JOIN bot_threads t ON t.id = m.thread_id
+                LEFT JOIN bots b ON b.id = t.bot_id
+                WHERE lower(m.text) LIKE ? ESCAPE '\\'
+                   OR EXISTS (
+                       SELECT 1 FROM chat_attachments a
+                       WHERE a.message_id = m.id AND lower(a.name) LIKE ? ESCAPE '\\'
+                   )
+                ORDER BY m.created_at DESC, m.id
+                LIMIT ?
+                """;
+        String pattern = "%" + escapeLike(query.toLowerCase(java.util.Locale.ROOT)) + "%";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, pattern);
+            statement.setString(2, pattern);
+            statement.setInt(3, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<SearchHit> hits = new ArrayList<>();
+                while (rows.next()) {
+                    String text = rows.getString("text");
+                    String role = rows.getString("role");
+                    hits.add(new SearchHit(
+                            "message",
+                            rows.getString("bot_id"),
+                            rows.getString("bot_name"),
+                            rows.getString("thread_id"),
+                            rows.getString("thread_title"),
+                            rows.getString("message_id"),
+                            "user".equals(role) ? "你的消息" : "Bot 消息",
+                            text,
+                            rows.getLong("created_at")
+                    ));
+                }
+                return hits;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public List<SearchHit> searchEvents(String query, int limit) {
+        String sql = """
+                SELECT e.turn_id, e.data, e.created_at,
+                       t.id AS thread_id, t.title AS thread_title,
+                       t.bot_id, b.name AS bot_name
+                FROM agent_events e
+                JOIN bot_threads t ON t.id = e.thread_id
+                LEFT JOIN bots b ON b.id = t.bot_id
+                WHERE lower(e.data) LIKE ? ESCAPE '\\'
+                  AND e.type IN ('tool.started', 'tool.completed', 'turn.failed', 'turn.completed')
+                ORDER BY e.created_at DESC, e.id DESC
+                LIMIT ?
+                """;
+        String pattern = "%" + escapeLike(query.toLowerCase(java.util.Locale.ROOT)) + "%";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, pattern);
+            statement.setInt(2, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<SearchHit> hits = new ArrayList<>();
+                while (rows.next()) {
+                    hits.add(new SearchHit(
+                            "event",
+                            rows.getString("bot_id"),
+                            rows.getString("bot_name"),
+                            rows.getString("thread_id"),
+                            rows.getString("thread_title"),
+                            null,
+                            "回合事件",
+                            rows.getString("data"),
+                            rows.getLong("created_at")
+                    ));
+                }
+                return hits;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
     public void deleteThread(String threadId) {
         try (Connection connection = open()) {
             connection.setAutoCommit(false);
@@ -472,5 +559,9 @@ public class ChatRepository {
                 ChatException.Reason.INTERNAL,
                 "无法访问 OpenBot 对话数据：" + exception.getMessage()
         );
+    }
+
+    private static String escapeLike(String value) {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 }

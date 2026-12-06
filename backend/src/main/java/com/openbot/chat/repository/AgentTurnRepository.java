@@ -36,6 +36,8 @@ public class AgentTurnRepository {
               thread_id TEXT NOT NULL,
               status TEXT NOT NULL,
               native_session_id TEXT,
+              prompt_text TEXT NOT NULL DEFAULT '',
+              retry_of TEXT,
               answer_text TEXT NOT NULL DEFAULT '',
               error TEXT,
               created_at INTEGER NOT NULL,
@@ -84,11 +86,38 @@ public class AgentTurnRepository {
     public AgentTurnRecord create(
             String id, String threadId, String nativeSessionId, long now, String message, List<ChatFile> files
     ) {
+        return create(id, threadId, nativeSessionId, now, message, files, null, true);
+    }
+
+    public AgentTurnRecord create(
+            String id,
+            String threadId,
+            String nativeSessionId,
+            long now,
+            String message,
+            List<ChatFile> files,
+            String retryOf
+    ) {
+        return create(id, threadId, nativeSessionId, now, message, files, retryOf, true);
+    }
+
+    public AgentTurnRecord create(
+            String id,
+            String threadId,
+            String nativeSessionId,
+            long now,
+            String prompt,
+            List<ChatFile> files,
+            String retryOf,
+            boolean recordUserMessage
+    ) {
         AgentTurnRecord turn = new AgentTurnRecord(
                 id,
                 threadId,
                 "running",
                 nativeSessionId,
+                prompt == null ? "" : prompt,
+                retryOf,
                 "",
                 null,
                 now,
@@ -98,8 +127,8 @@ public class AgentTurnRepository {
             connection.setAutoCommit(false);
             try {
                 insertTurn(connection, turn);
-                if (message != null) {
-                    ChatRepository.insertMessage(connection, threadId, "user", message, files);
+                if (recordUserMessage && prompt != null) {
+                    ChatRepository.insertMessage(connection, threadId, "user", prompt, files);
                 }
                 connection.commit();
                 return turn;
@@ -117,23 +146,26 @@ public class AgentTurnRepository {
 
     private void insertTurn(Connection connection, AgentTurnRecord turn) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO agent_turns(id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO agent_turns(id, thread_id, status, native_session_id, prompt_text, retry_of, "
+                        + "answer_text, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             statement.setString(1, turn.getId());
             statement.setString(2, turn.getThreadId());
             statement.setString(3, turn.getStatus());
             statement.setString(4, turn.getNativeSessionId());
-            statement.setString(5, turn.getAnswerText());
-            statement.setString(6, turn.getError());
-            statement.setLong(7, turn.getCreatedAt());
-            statement.setLong(8, turn.getUpdatedAt());
+            statement.setString(5, turn.getPromptText());
+            statement.setString(6, turn.getRetryOf());
+            statement.setString(7, turn.getAnswerText());
+            statement.setString(8, turn.getError());
+            statement.setLong(9, turn.getCreatedAt());
+            statement.setLong(10, turn.getUpdatedAt());
             statement.executeUpdate();
         }
     }
 
     public Optional<AgentTurnRecord> active(String threadId) {
         return findOne(
-                "SELECT id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at "
+                "SELECT id, thread_id, status, native_session_id, prompt_text, retry_of, answer_text, error, "
+                        + "created_at, updated_at "
                         + "FROM agent_turns WHERE thread_id = ? AND status = 'running'",
                 threadId
         );
@@ -141,10 +173,29 @@ public class AgentTurnRepository {
 
     public Optional<AgentTurnRecord> find(String turnId) {
         return findOne(
-                "SELECT id, thread_id, status, native_session_id, answer_text, error, created_at, updated_at "
+                "SELECT id, thread_id, status, native_session_id, prompt_text, retry_of, answer_text, error, "
+                        + "created_at, updated_at "
                         + "FROM agent_turns WHERE id = ?",
                 turnId
         );
+    }
+
+    public List<AgentTurnRecord> turnsForThread(String threadId) {
+        String sql = "SELECT id, thread_id, status, native_session_id, prompt_text, retry_of, answer_text, error, "
+                + "created_at, updated_at FROM agent_turns WHERE thread_id = ? ORDER BY created_at, id";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, threadId);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<AgentTurnRecord> turns = new ArrayList<>();
+                while (rows.next()) {
+                    turns.add(readTurn(rows));
+                }
+                return turns;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
     }
 
     public void updateSession(String turnId, String nativeSessionId) {
@@ -244,6 +295,25 @@ public class AgentTurnRepository {
         );
     }
 
+    public List<AgentEventRecord> eventsForTurn(String threadId, String turnId) {
+        String sql = "SELECT id, turn_id, thread_id, type, data, created_at FROM agent_events "
+                + "WHERE thread_id = ? AND turn_id = ? ORDER BY created_at, id";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, threadId);
+            statement.setString(2, turnId);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<AgentEventRecord> events = new ArrayList<>();
+                while (rows.next()) {
+                    events.add(readEvent(rows));
+                }
+                return events;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
     public long latestEventId(String threadId) {
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(
@@ -295,6 +365,8 @@ public class AgentTurnRepository {
                     statement.execute(sql);
                 }
             }
+            ensureColumn(connection, "agent_turns", "prompt_text", "TEXT NOT NULL DEFAULT ''");
+            ensureColumn(connection, "agent_turns", "retry_of", "TEXT");
             statement.executeUpdate(
                     "UPDATE agent_turns SET status = 'failed', "
                             + "error = CASE WHEN error IS NULL OR error = '' "
@@ -311,6 +383,8 @@ public class AgentTurnRepository {
                 row.getString("thread_id"),
                 row.getString("status"),
                 row.getString("native_session_id"),
+                row.getString("prompt_text"),
+                row.getString("retry_of"),
                 row.getString("answer_text"),
                 row.getString("error"),
                 row.getLong("created_at"),
@@ -339,6 +413,21 @@ public class AgentTurnRepository {
 
     private Connection open() throws SQLException {
         return SqliteConnections.open(databaseUrl);
+    }
+
+    private void ensureColumn(Connection connection, String table, String column, String definition)
+            throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rows.next()) {
+                if (column.equals(rows.getString("name"))) {
+                    return;
+                }
+            }
+        }
+        try (Statement statement = connection.createStatement()) {
+            statement.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+        }
     }
 
     private ChatException databaseFailure(SQLException exception) {

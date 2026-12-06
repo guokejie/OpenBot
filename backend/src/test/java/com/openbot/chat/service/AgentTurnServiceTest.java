@@ -147,6 +147,110 @@ class AgentTurnServiceTest {
     }
 
     @Test
+    void exposesAReceiptAndRetriesAFailedTurnWithoutDuplicatingTheUserMessage() {
+        String database = temp.resolve("receipts.db").toString();
+        BotService bots = mock(BotService.class);
+        AiProviderService providers = mock(AiProviderService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "测试 Bot", "帮助测试", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots, providers, chats, turns, new AgentEventBroker(), runner,
+                mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), mock(BotMemoryTool.class),
+                temp.resolve("workspaces").toString()
+        );
+        ChatService conversations = new ChatService(bots, chats, turns);
+        String threadId = chats.createThread("bot-1", "Receipt", temp.toString()).getId();
+
+        AgentTurnRecord first = service.start("bot-1", threadId, "检查并修改项目");
+        runner.observer.usageUpdated(Map.of(
+                "inputTokens", 1200,
+                "outputTokens", 300,
+                "cachedInputTokens", 400
+        ));
+        runner.observer.toolStarted("file-1", "修改文件", "应用代码变更", Map.of());
+        runner.observer.toolCompleted("file-1", true, List.of(Map.of(
+                "path", temp.resolve("src/App.tsx").toString(),
+                "kind", Map.of("type", "update"),
+                "diff", "@@ -1 +1 @@\n-old\n+new"
+        )));
+        runner.observer.assistantCompleted("完成");
+        runner.observer.completed();
+
+        ChatThreadDto completedThread = conversations.thread("bot-1", threadId);
+        assertThat(completedThread.getReceipts()).hasSize(1);
+        assertThat(completedThread.getReceipts().getFirst())
+                .satisfies(receipt -> {
+                    assertThat(receipt.getPrompt()).isEqualTo("检查并修改项目");
+                    assertThat(receipt.getToolCount()).isEqualTo(1);
+                    assertThat(receipt.getFiles()).hasSize(1);
+                    assertThat(receipt.getFiles().getFirst().getPath()).isEqualTo("src/App.tsx");
+                    assertThat(receipt.getUsage().getInputTokens()).isEqualTo(1200);
+                });
+
+        AgentTurnRecord second = service.start("bot-1", threadId, "会失败的回合");
+        runner.observer.failed("请重新登录：401 Unauthorized");
+        ChatThreadDto failedThread = conversations.thread("bot-1", threadId);
+        assertThat(failedThread.getReceipts().getLast().getFailureKind()).isEqualTo("authentication");
+        assertThat(failedThread.getMessages()).extracting(message -> message.getText())
+                .containsExactly("检查并修改项目", "完成", "会失败的回合");
+
+        AgentTurnRecord retried = service.retry("bot-1", threadId, second.getId());
+        assertThat(retried.getStatus()).isEqualTo("running");
+        assertThat(retried.getPromptText()).isEqualTo("会失败的回合");
+        assertThat(retried.getRetryOf()).isEqualTo(second.getId());
+        assertThat(conversations.thread("bot-1", threadId).getMessages()).hasSize(3);
+        assertThat(service.diagnostics("bot-1", threadId, first.getId()).getEvents())
+                .extracting(event -> event.getType())
+                .contains("tool.started", "turn.usage", "turn.completed");
+    }
+
+    @Test
+    void restoresTheOriginalAttachmentWhenRetrying() {
+        String database = temp.resolve("retry-attachment.db").toString();
+        BotService bots = mock(BotService.class);
+        AiProviderService providers = mock(AiProviderService.class);
+        when(bots.get("bot-1")).thenReturn(new BotRecord(
+                "bot-1", "测试 Bot", "帮助测试", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1
+        ));
+        when(providers.describe(false)).thenReturn(providerList());
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, new ObjectMapper());
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots, providers, chats, turns, new AgentEventBroker(), runner,
+                mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("retry-memory").toString()), mock(BotMemoryTool.class),
+                temp.resolve("retry-workspaces").toString()
+        );
+        String threadId = chats.createThread("bot-1", "Retry attachment", null).getId();
+
+        AgentTurnRecord failed = service.start(
+                "bot-1",
+                threadId,
+                "处理附件",
+                List.of(new MockMultipartFile(
+                        "files", "sales.csv", "text/csv", "amount\n10\n".getBytes(StandardCharsets.UTF_8)
+                ))
+        );
+        runner.observer.failed("读取超时");
+        service.retry("bot-1", threadId, failed.getId());
+
+        assertThat(runner.request.prompt())
+                .contains("处理附件")
+                .contains("sales.csv")
+                .contains("<attached-file");
+        assertThat(chats.messages(threadId)).hasSize(1);
+    }
+
+    @Test
     void uploadsCsvAndDownloadsTheReportFromTheOwningMessageAfterReload() throws Exception {
         String database = temp.resolve("attachments.db").toString();
         BotService bots = mock(BotService.class);

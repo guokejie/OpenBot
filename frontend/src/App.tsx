@@ -11,7 +11,11 @@ import DeleteConversationDialog from './DeleteConversationDialog'
 import EditBotDialog from './EditBotDialog'
 import MarkdownMessage from './MarkdownMessage'
 import QuestionCard, { readQuestions } from './QuestionCard'
+import SearchDialog, { type SearchHit } from './SearchDialog'
 import SettingsDialog from './SettingsDialog'
+import TurnDiagnosticsDialog from './TurnDiagnosticsDialog'
+import TurnReceiptCard from './TurnReceiptCard'
+import WorkspaceDialog from './WorkspaceDialog'
 import { useConnectors } from './useConnectors'
 import { useBots, type Bot } from './useBots'
 import {
@@ -122,6 +126,10 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'ai'>('overview')
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [diagnosticsTurnId, setDiagnosticsTurnId] = useState<string | null>(null)
+  const [workspaceOpen, setWorkspaceOpen] = useState(false)
+  const [pendingSearchThread, setPendingSearchThread] = useState<{ botId: string, threadId: string } | null>(null)
   const connectors = useConnectors()
   const connectionCount = connectors.accounts.filter((account) => account.status === 'ACTIVE').length
   const health = useBackendHealth()
@@ -160,6 +168,27 @@ export default function App() {
   useEffect(() => {
     if (activeBot && activeBot.id === activeBotId) sessionStorage.setItem('openbot.activeBot', activeBotId)
   }, [activeBot, activeBotId])
+
+  useEffect(() => {
+    function openSearch(event: globalThis.KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setSearchOpen(true)
+      }
+    }
+    document.addEventListener('keydown', openSearch)
+    return () => document.removeEventListener('keydown', openSearch)
+  }, [])
+
+  useEffect(() => {
+    if (!pendingSearchThread || activeBot?.id !== pendingSearchThread.botId) return
+    if (chat.conversations.some((conversation) => conversation.id === pendingSearchThread.threadId)) {
+      if (chat.activeThreadId !== pendingSearchThread.threadId) {
+        void chat.select(pendingSearchThread.threadId)
+      }
+      setPendingSearchThread(null)
+    }
+  }, [activeBot?.id, chat.activeThreadId, chat.conversations, pendingSearchThread])
 
   useEffect(() => {
     if (bots.length && !bots.some((bot) => bot.id === activeBotId)) {
@@ -227,6 +256,19 @@ export default function App() {
   function openSettings(page: 'overview' | 'ai' = 'overview') {
     setSettingsStartPage(page)
     setSettingsOpen(true)
+  }
+
+  function openSearchHit(hit: SearchHit) {
+    setSearchOpen(false)
+    setAccountMenuOpen(false)
+    if (!hit.threadId) {
+      setActiveBotId(hit.botId)
+      return
+    }
+    sessionStorage.setItem(`openbot.thread.${hit.botId}`, hit.threadId)
+    setPendingSearchThread({ botId: hit.botId, threadId: hit.threadId })
+    if (hit.botId !== activeBotId) setActiveBotId(hit.botId)
+    if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
   }
 
   function selectBot(id: string) {
@@ -426,6 +468,7 @@ export default function App() {
     createdAt: message.createdAt,
     node: renderMessage(message),
   }))
+  const receiptsByTurn = new Map((chat.thread?.receipts ?? []).map((receipt) => [receipt.id, receipt]))
   for (const event of chat.events) {
     if (event.type === 'tool.started') {
       timeline.push({
@@ -440,7 +483,25 @@ export default function App() {
         createdAt: event.createdAt,
         node: renderEvent(event, requestResolutions.get(requestId)),
       })
-    } else if (event.type === 'turn.failed' || event.type === 'turn.cancelled') {
+    } else if (event.type === 'turn.completed' || event.type === 'turn.failed' || event.type === 'turn.cancelled') {
+      const receipt = receiptsByTurn.get(event.turnId)
+      if (receipt) {
+        timeline.push({
+          key: `receipt-${receipt.id}`,
+          createdAt: event.createdAt,
+          node: (
+            <TurnReceiptCard
+              receipt={receipt}
+              onRetry={async (turnId) => {
+                await chat.retry(turnId)
+              }}
+              onDiagnostics={setDiagnosticsTurnId}
+              onOpenWorkspace={() => setWorkspaceOpen(true)}
+            />
+          ),
+        })
+        continue
+      }
       timeline.push({
         key: `event-${event.id}`,
         createdAt: event.createdAt,
@@ -492,7 +553,19 @@ export default function App() {
                 height={28}
                 className="size-7 shrink-0 rounded-lg"
               />
-              <span className="truncate text-[13px] font-semibold tracking-tight">OpenBot 工作区</span>
+              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">OpenBot 工作区</span>
+              <button
+                type="button"
+                aria-label="搜索所有对话"
+                title="搜索所有对话 (⌘K)"
+                onClick={() => setSearchOpen(true)}
+                className="grid size-7 shrink-0 place-items-center rounded-full text-[#666960] hover:bg-[#e1e1dd] hover:text-[#31342d]"
+              >
+                <svg viewBox="0 0 20 20" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                  <circle cx="8.5" cy="8.5" r="5.2" />
+                  <path d="m12.4 12.4 3.7 3.7" strokeLinecap="round" />
+                </svg>
+              </button>
             </div>
 
             <nav aria-label="Bot 列表" className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -727,11 +800,11 @@ export default function App() {
                 aria-haspopup="dialog"
                 aria-controls={connectorsOpen ? 'connector-dialog' : undefined}
                 onClick={openConnectors}
-                className="flex min-h-7 flex-1 items-center justify-center gap-2 rounded-full border border-[#d7d7d2] bg-[#EFEFEC] px-2.5 text-[11px] font-medium hover:bg-[#e3e3df]"
+                className="flex min-h-7 min-w-0 flex-1 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap rounded-full border border-[#d7d7d2] bg-[#EFEFEC] px-2 text-[11px] font-medium hover:bg-[#e3e3df]"
               >
                 连接器
                 {connectionCount > 0 && (
-                  <span aria-hidden="true" className="rounded-full bg-[#EFEFEC] px-1.5 text-[10px] text-[#555752]">
+                  <span aria-hidden="true" className="shrink-0 rounded-full bg-[#EFEFEC] px-1.5 text-[10px] text-[#555752]">
                     {connectionCount}
                   </span>
                 )}
@@ -951,6 +1024,27 @@ export default function App() {
           onOpenConnectors={openConnectors}
           onBotUpdated={replaceBot}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+      {searchOpen && (
+        <SearchDialog
+          onOpenHit={openSearchHit}
+          onClose={() => setSearchOpen(false)}
+        />
+      )}
+      {diagnosticsTurnId && activeBot && chat.activeThreadId && (
+        <TurnDiagnosticsDialog
+          botId={activeBot.id}
+          threadId={chat.activeThreadId}
+          turnId={diagnosticsTurnId}
+          onClose={() => setDiagnosticsTurnId(null)}
+        />
+      )}
+      {workspaceOpen && activeBot && chat.activeThreadId && (
+        <WorkspaceDialog
+          botId={activeBot.id}
+          threadId={chat.activeThreadId}
+          onClose={() => setWorkspaceOpen(false)}
         />
       )}
       {createBotOpen && (

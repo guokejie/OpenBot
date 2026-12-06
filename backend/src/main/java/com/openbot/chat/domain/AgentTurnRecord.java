@@ -13,6 +13,8 @@ public final class AgentTurnRecord {
     private String threadId;
     private String status;
     private String nativeSessionId;
+    private String promptText;
+    private String retryOf;
     private String answerText;
     private String error;
     private long createdAt;

@@ -58,6 +58,9 @@ public interface AgentTurnRunner {
 
         void toolCompleted(String itemId, boolean ok, Object output);
 
+        default void usageUpdated(Map<String, Object> usage) {
+        }
+
         void approvalRequested(
                 String requestId,
                 String tool,
