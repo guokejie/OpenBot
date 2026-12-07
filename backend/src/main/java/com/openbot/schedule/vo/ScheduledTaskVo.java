@@ -14,6 +14,7 @@ public final class ScheduledTaskVo {
     private final String name;
     private final String prompt;
     private final String workspacePath;
+    private final String resultThreadId;
     private final String kind;
     private final String runAt;
     private final String timeOfDay;
@@ -36,6 +37,7 @@ public final class ScheduledTaskVo {
                 task.getName(),
                 task.getPrompt(),
                 task.getWorkspacePath(),
+                task.getResultThreadId(),
                 task.getKind(),
                 task.getRunAt(),
                 task.getTimeOfDay(),

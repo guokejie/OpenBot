@@ -7,6 +7,7 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import lombok.Getter;
 import lombok.Setter;
+import lombok.AccessLevel;
 
 @Getter
 @Setter
@@ -21,6 +22,17 @@ public final class ScheduledTaskDto {
     private String prompt;
 
     private String workspacePath;
+
+    @Size(max = 100, message = "结果会话 ID 过长")
+    private String resultThreadId;
+
+    @Setter(AccessLevel.NONE)
+    private boolean resultThreadSpecified;
+
+    public void setResultThreadId(String resultThreadId) {
+        this.resultThreadId = resultThreadId;
+        this.resultThreadSpecified = true;
+    }
 
     @NotBlank(message = "请选择调度方式")
     @Pattern(

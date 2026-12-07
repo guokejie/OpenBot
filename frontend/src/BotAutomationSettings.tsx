@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { apiRequest, errorMessage } from './apiRequest'
+import type { ConversationSummary } from './useChatThread'
 
 type AutomationKind = 'daily' | 'weekly' | 'cron' | 'once' | 'webhook' | 'event'
 
@@ -9,6 +10,7 @@ interface Automation {
   name: string
   prompt: string
   workspacePath: string | null
+  resultThreadId: string | null
   kind: AutomationKind
   runAt: string | null
   timeOfDay: string | null
@@ -44,6 +46,7 @@ interface Draft {
   name: string
   prompt: string
   workspacePath: string
+  resultThreadId: string
   kind: AutomationKind
   runAt: string
   timeOfDay: string
@@ -74,6 +77,7 @@ function emptyDraft(): Draft {
     name: '',
     prompt: '',
     workspacePath: '',
+    resultThreadId: '',
     kind: 'daily',
     runAt: defaultOnceAt(),
     timeOfDay: '09:00',
@@ -92,6 +96,7 @@ function fromAutomation(automation: Automation): Draft {
     name: automation.name,
     prompt: automation.prompt,
     workspacePath: automation.workspacePath ?? '',
+    resultThreadId: automation.resultThreadId ?? '',
     kind: automation.kind,
     runAt: automation.runAt ?? defaultOnceAt(),
     timeOfDay: automation.timeOfDay ?? '09:00',
@@ -142,6 +147,8 @@ function endpointUrl(path: string | null) {
 export default function BotAutomationSettings({ botId }: { botId: string }) {
   const base = `/api/bots/${encodeURIComponent(botId)}/automations`
   const [automations, setAutomations] = useState<Automation[]>([])
+  const [conversations, setConversations] = useState<ConversationSummary[] | null>(null)
+  const [conversationsError, setConversationsError] = useState('')
   const [draft, setDraft] = useState<Draft | null>(null)
   const [runsFor, setRunsFor] = useState<string | null>(null)
   const [runs, setRuns] = useState<AutomationRun[]>([])
@@ -155,6 +162,17 @@ export default function BotAutomationSettings({ botId }: { botId: string }) {
     setDraft(null)
     setRunsFor(null)
     void load()
+  }, [botId])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const url = `/api/bots/${encodeURIComponent(botId)}/threads`
+    void apiRequest<ConversationSummary[]>(url, 'GET', controller.signal)
+      .then(setConversations)
+      .catch((cause) => {
+        if (!controller.signal.aborted) setConversationsError(errorMessage(cause))
+      })
+    return () => controller.abort()
   }, [botId])
 
   async function load() {
@@ -172,10 +190,12 @@ export default function BotAutomationSettings({ botId }: { botId: string }) {
     setError('')
     setNotice('')
     try {
+      const currentDestination = automations.find((automation) => automation.id === draft.id)?.resultThreadId ?? ''
       const body = JSON.stringify({
         name: draft.name.trim(),
         prompt: draft.prompt.trim(),
         workspacePath: draft.workspacePath.trim() || null,
+        ...(draft.resultThreadId !== currentDestination ? { resultThreadId: draft.resultThreadId || null } : {}),
         kind: draft.kind,
         runAt: draft.kind === 'once' ? draft.runAt : null,
         timeOfDay: draft.kind === 'daily' || draft.kind === 'weekly' ? draft.timeOfDay : null,
@@ -371,6 +391,22 @@ export default function BotAutomationSettings({ botId }: { botId: string }) {
               <input aria-label="自动化工作目录" value={draft.workspacePath} onChange={(event) => setDraft({ ...draft, workspacePath: event.target.value })} placeholder="留空则使用 Bot 默认工作区" className="mt-1 h-8 w-full rounded-md border border-[#d7d7d0] px-2 font-mono text-[10px] outline-none focus:border-[#899476]" />
             </label>
           </div>
+          <label className="block">
+            <span className="text-[10px] font-medium text-[#55584f]">结果发到</span>
+            <select
+              value={draft.resultThreadId}
+              disabled={conversations === null}
+              onChange={(event) => setDraft({ ...draft, resultThreadId: event.target.value })}
+              className="mt-1 h-8 w-full rounded-md border border-[#d7d7d0] bg-white px-2 text-[11px] disabled:opacity-60"
+            >
+              <option value="">{conversations === null && !conversationsError ? '正在加载会话…' : '仅保留在运行记录'}</option>
+              {draft.resultThreadId && !conversations?.some((thread) => thread.id === draft.resultThreadId) && (
+                <option value={draft.resultThreadId}>{conversations === null ? '当前目标会话' : '原目标会话已不可选'}</option>
+              )}
+              {conversations?.map((thread) => <option key={thread.id} value={thread.id}>{thread.title}</option>)}
+            </select>
+            {conversationsError && <span role="alert" className="mt-1 block text-[11px] text-[#8d3e35]">{conversationsError}</span>}
+          </label>
           <label className="block">
             <span className="text-[10px] font-medium text-[#55584f]">任务指令</span>
             <textarea aria-label="自动化指令" value={draft.prompt} onChange={(event) => setDraft({ ...draft, prompt: event.target.value })} rows={5} className="mt-1 block w-full resize-y rounded-lg border border-[#d8d8d2] bg-[#fafaf7] px-2.5 py-2 text-[11px] leading-5 outline-none focus:border-[#899476]" />

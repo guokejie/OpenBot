@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
 import ConnectorDialog from './ConnectorDialog'
 import BotAvatar from './BotAvatar'
+import AutomationInbox from './AutomationInbox'
 import BotModelPicker from './BotModelPicker'
 import CreateBotDialog from './CreateBotDialog'
 import ConversationDialog from './ConversationDialog'
@@ -128,9 +129,10 @@ export default function App() {
   const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'bot' | 'ai'>('overview')
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [inboxOpen, setInboxOpen] = useState(false)
   const [diagnosticsTurnId, setDiagnosticsTurnId] = useState<string | null>(null)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
-  const [pendingSearchThread, setPendingSearchThread] = useState<{ botId: string, threadId: string } | null>(null)
+  const [pendingConversation, setPendingConversation] = useState<{ botId: string, threadId: string } | null>(null)
   const [pendingEditBotId, setPendingEditBotId] = useState<string | null>(null)
   const connectors = useConnectors()
   const connectionCount = connectors.accounts.filter((account) => account.status === 'ACTIVE').length
@@ -183,14 +185,14 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (!pendingSearchThread || activeBot?.id !== pendingSearchThread.botId) return
-    if (chat.conversations.some((conversation) => conversation.id === pendingSearchThread.threadId)) {
-      if (chat.activeThreadId !== pendingSearchThread.threadId) {
-        void chat.select(pendingSearchThread.threadId)
+    if (!pendingConversation || activeBot?.id !== pendingConversation.botId) return
+    if (chat.conversations.some((conversation) => conversation.id === pendingConversation.threadId)) {
+      if (chat.activeThreadId !== pendingConversation.threadId) {
+        void chat.select(pendingConversation.threadId)
       }
-      setPendingSearchThread(null)
+      setPendingConversation(null)
     }
-  }, [activeBot?.id, chat.activeThreadId, chat.conversations, pendingSearchThread])
+  }, [activeBot?.id, chat.activeThreadId, chat.conversations, pendingConversation])
 
   useEffect(() => {
     if (!pendingEditBotId || activeBot?.id !== pendingEditBotId) return
@@ -280,9 +282,18 @@ export default function App() {
       setActiveBotId(hit.botId)
       return
     }
-    sessionStorage.setItem(`openbot.thread.${hit.botId}`, hit.threadId)
-    setPendingSearchThread({ botId: hit.botId, threadId: hit.threadId })
-    if (hit.botId !== activeBotId) setActiveBotId(hit.botId)
+    openConversation(hit.botId, hit.threadId)
+  }
+
+  function openConversation(botId: string, threadId: string) {
+    sessionStorage.setItem(`openbot.thread.${botId}`, threadId)
+    if (activeBot?.id === botId) {
+      setPendingConversation(null)
+      void chat.reload(threadId)
+    } else {
+      setPendingConversation({ botId, threadId })
+      setActiveBotId(botId)
+    }
     if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
   }
 
@@ -336,13 +347,28 @@ export default function App() {
     if (!activeBot) return null
     const isUser = message.role === 'user'
     const threadId = chat.thread?.id
+    const sourceThreadId = message.sourceThreadId
 
     return (
       <li key={message.id} className={`flex items-start gap-2.5 ${isUser ? 'justify-end' : ''}`}>
         {!isUser && <BotAvatar bot={activeBot} className="size-6 text-[13px]" />}
         <div className={`min-w-0 ${isUser ? 'max-w-[80%]' : 'max-w-[calc(100%-2.2rem)] md:pr-9'}`}>
           {!isUser && <p className="mb-1 text-[11px] text-[#605f58]">{activeBot.name}</p>}
-          {message.text && (isUser ? (
+          {message.kind === 'automation_result' ? (
+            <div className="max-w-full rounded-[15px] rounded-tl-[5px] border border-[#deded7] bg-[#fffefa] px-3 py-2.5">
+              <p className="text-[11px] font-semibold text-[#526047]">自动化结果</p>
+              <p className="mt-1 whitespace-pre-wrap wrap-anywhere text-[13px] leading-relaxed">{message.text}</p>
+              {sourceThreadId && (
+                <button
+                  type="button"
+                  onClick={() => openConversation(activeBot.id, sourceThreadId)}
+                  className="mt-2 rounded text-[12px] font-medium text-[#465f3b] underline underline-offset-2"
+                >
+                  查看本次运行
+                </button>
+              )}
+            </div>
+          ) : message.text && (isUser ? (
             <p className="w-fit whitespace-pre-wrap wrap-anywhere rounded-[15px] rounded-tr-[5px] bg-[#EFEFEC] px-3 py-2 text-[13px] leading-[1.55]">
               <span className="sr-only">你说：</span>
               {message.text}
@@ -578,6 +604,16 @@ export default function App() {
               />
               <span className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-tight">OpenBot 工作区</span>
             </div>
+            <button
+              type="button"
+              onClick={() => setInboxOpen(true)}
+              className="mx-1 mt-1 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-[#444641] hover:bg-[#ddded8]"
+            >
+              <svg viewBox="0 0 20 20" className="size-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                <path d="M3.5 10.5 6 5h8l2.5 5.5V15H3.5z M3.5 10.5h4l1 2h3l1-2h4" strokeLinejoin="round" />
+              </svg>
+              自动化收件箱
+            </button>
 
             <nav aria-label="Bot 列表" className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
               <div className="mb-1.5 flex items-center justify-between px-2">
@@ -1055,6 +1091,15 @@ export default function App() {
         <SearchDialog
           onOpenHit={openSearchHit}
           onClose={() => setSearchOpen(false)}
+        />
+      )}
+      {inboxOpen && (
+        <AutomationInbox
+          onClose={() => setInboxOpen(false)}
+          onOpenRun={(botId, threadId) => {
+            setInboxOpen(false)
+            openConversation(botId, threadId)
+          }}
         />
       )}
       {diagnosticsTurnId && activeBot && chat.activeThreadId && (

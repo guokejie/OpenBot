@@ -40,6 +40,7 @@ import com.openbot.schedule.domain.ScheduledTaskRecord;
 import com.openbot.schedule.dto.ScheduledTaskDto;
 import com.openbot.schedule.repository.ScheduledTaskRepository;
 import com.openbot.schedule.vo.AutomationTriggerResult;
+import com.openbot.schedule.vo.AutomationInboxItem;
 import com.openbot.schedule.vo.ScheduleRunVo;
 import com.openbot.schedule.vo.ScheduledTaskVo;
 import lombok.extern.slf4j.Slf4j;
@@ -98,6 +99,7 @@ public class ScheduledTaskService implements SmartLifecycle {
         bots.get(botId);
         long now = System.currentTimeMillis();
         ScheduledTaskRecord task = taskRecord(UUID.randomUUID().toString(), botId, input, now, 0L, null);
+        task.setResultThreadId(resultThread(botId, input.getResultThreadId()));
         task.setNextRunAt(task.isEnabled() ? next(task, now) : null);
         return ScheduledTaskVo.from(repository.create(task));
     }
@@ -113,6 +115,8 @@ public class ScheduledTaskService implements SmartLifecycle {
                 current.getLastRunAt() == null ? 0L : current.getLastRunAt(),
                 current.getTriggerToken()
         );
+        updated.setResultThreadId(input.isResultThreadSpecified()
+                ? resultThread(botId, input.getResultThreadId()) : current.getResultThreadId());
         updated.setNextRunAt(updated.isEnabled() ? next(updated, now) : null);
         return ScheduledTaskVo.from(repository.update(updated));
     }
@@ -140,6 +144,29 @@ public class ScheduledTaskService implements SmartLifecycle {
     public List<ScheduleRunVo> runs(String botId, String id) {
         require(botId, id);
         return repository.runs(id, 50).stream().map(ScheduleRunVo::from).toList();
+    }
+
+    public List<AutomationInboxItem> inbox() {
+        return repository.inbox(100);
+    }
+
+    public void dismissFailure(String runId) {
+        if (!repository.dismissFailure(runId)) {
+            throw new ChatException(ChatException.Reason.NOT_FOUND, "找不到这条失败记录");
+        }
+    }
+
+    private String resultThread(String botId, String threadId) {
+        if (threadId == null || threadId.isBlank()) {
+            return null;
+        }
+        String id = threadId.strip();
+        boolean available = chats.threads(botId, false).stream()
+                .anyMatch(thread -> id.equals(thread.getThread().getId()));
+        if (!available) {
+            throw new ChatException(ChatException.Reason.BAD_REQUEST, "请选择这个 Bot 下未归档的会话");
+        }
+        return id;
     }
 
     public synchronized AutomationTriggerResult trigger(
@@ -204,6 +231,9 @@ public class ScheduledTaskService implements SmartLifecycle {
     }
 
     public synchronized void tick() {
+        for (String runId : repository.pendingResultIds(TICK_LIMIT)) {
+            deliverResult(runId);
+        }
         long now = System.currentTimeMillis();
         for (ScheduledTaskRecord task : repository.due(now, TICK_LIMIT)) {
             if (task.getNextRunAt() == null) {
@@ -286,9 +316,14 @@ public class ScheduledTaskService implements SmartLifecycle {
             thread.setWorkspacePath(task.getWorkspacePath());
             String threadId = chats.create(task.getBotId(), thread).getThread().getId();
             run.setThreadId(threadId);
+            repository.attachRunThread(run.getId(), threadId);
 
             AtomicBoolean settled = new AtomicBoolean(false);
             subscription.set(events.subscribe(threadId, event -> {
+                if ("turn.started".equals(event.getType())) {
+                    repository.startRun(run.getId(), threadId, event.getTurnId());
+                    return;
+                }
                 if ("approval.requested".equals(event.getType()) || "question.requested".equals(event.getType())) {
                     repository.updateRunStatus(run.getId(), "waiting", "等待用户处理");
                     return;
@@ -314,6 +349,9 @@ public class ScheduledTaskService implements SmartLifecycle {
                     if (current != null) {
                         current.close();
                     }
+                    if ("completed".equals(status) && run.getResultThreadId() != null) {
+                        deliverResult(run.getId());
+                    }
                     drainQueued();
                 }
             }));
@@ -333,6 +371,14 @@ public class ScheduledTaskService implements SmartLifecycle {
             }
             repository.finishRun(run.getId(), "failed", exception.getMessage());
             log.warn("Automation {} failed to start: {}", task.getId(), exception.getMessage());
+        }
+    }
+
+    private void deliverResult(String runId) {
+        try {
+            repository.deliverResult(runId).ifPresent(events::publish);
+        } catch (RuntimeException exception) {
+            log.warn("Automation result {} could not be delivered: {}", runId, exception.getMessage());
         }
     }
 
@@ -563,7 +609,7 @@ public class ScheduledTaskService implements SmartLifecycle {
             String payload,
             String deliveryId
     ) {
-        return new ScheduleRunRecord(
+        ScheduleRunRecord run = new ScheduleRunRecord(
                 UUID.randomUUID().toString(),
                 task.getId(),
                 task.getBotId(),
@@ -578,6 +624,8 @@ public class ScheduledTaskService implements SmartLifecycle {
                 null,
                 null
         );
+        run.setResultThreadId(task.getResultThreadId());
+        return run;
     }
 
     private static boolean terminal(AgentEventRecord event) {

@@ -16,6 +16,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   kind: string
   text: string
+  sourceThreadId?: string | null
   attachments?: ChatAttachment[]
   createdAt: number
 }
@@ -287,6 +288,8 @@ export function useChatThread(botId: string | undefined) {
         setActiveTurn(null)
         void loadThread(subscribedBotId, subscribedThreadId, false)
         void loadConversations(subscribedBotId, subscribedThreadId)
+      } else if (next.type === 'automation.result') {
+        void loadThread(subscribedBotId, subscribedThreadId, false)
       } else if (next.type === 'turn.completed' || next.type === 'turn.cancelled') {
         setActiveTurn(null)
         void loadThread(subscribedBotId, subscribedThreadId, false)
@@ -498,8 +501,8 @@ export function useChatThread(botId: string | undefined) {
     create,
     update,
     remove,
-    reload: async () => {
-      if (botId) await loadConversations(botId, activeThread.current ?? undefined)
+    reload: async (threadId?: string) => {
+      if (botId) await loadConversations(botId, threadId ?? activeThread.current ?? undefined)
     },
     send,
     cancel,

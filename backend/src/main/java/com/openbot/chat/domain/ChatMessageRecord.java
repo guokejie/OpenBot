@@ -16,5 +16,6 @@ public final class ChatMessageRecord {
     private String kind;
     private String text;
     private long createdAt;
+    private String sourceThreadId;
     private final List<ChatAttachment> attachments = new ArrayList<>();
 }

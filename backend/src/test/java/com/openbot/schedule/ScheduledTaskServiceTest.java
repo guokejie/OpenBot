@@ -6,37 +6,152 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
+import java.util.List;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openbot.bot.domain.BotRecord;
+import com.openbot.bot.repository.BotRepository;
 import com.openbot.bot.service.BotService;
 import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.AgentTurnRecord;
+import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.repository.AgentTurnRepository;
 import com.openbot.chat.repository.ChatRepository;
 import com.openbot.chat.service.AgentEventBroker;
 import com.openbot.chat.service.AgentTurnService;
 import com.openbot.chat.service.ChatService;
+import com.openbot.schedule.controller.AutomationInboxController;
 import com.openbot.schedule.domain.ScheduledTaskRecord;
 import com.openbot.schedule.dto.ScheduledTaskDto;
 import com.openbot.schedule.repository.ScheduledTaskRepository;
 import com.openbot.schedule.service.ScheduledTaskService;
 import com.openbot.schedule.vo.ScheduleRunVo;
 import com.openbot.schedule.vo.ScheduledTaskVo;
+import com.openbot.schedule.vo.AutomationInboxItem;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 class ScheduledTaskServiceTest {
 
     @TempDir
     Path temp;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void postsTheResultToTheSavedConversationOnce(boolean restartBeforeDelivery) {
+        String database = temp.resolve("results.db").toString();
+        BotRepository botRepository = new BotRepository(database);
+        ChatRepository chatRepository = new ChatRepository(database);
+        AgentTurnRepository turnRepository = new AgentTurnRepository(database, new ObjectMapper());
+        ScheduledTaskRepository repository = new ScheduledTaskRepository(database);
+        BotService bots = mock(BotService.class);
+        when(bots.get("frontend")).thenReturn(botRepository.find("frontend").orElseThrow());
+        ChatService chats = new ChatService(bots, chatRepository, turnRepository);
+        AgentEventBroker events = new AgentEventBroker();
+        AgentTurnService turns = mock(AgentTurnService.class);
+        when(turns.startAutomation(eq("frontend"), anyString(), anyString())).thenAnswer(invocation -> {
+            String threadId = invocation.getArgument(1);
+            return turnRepository.create("result-turn", threadId, null, System.currentTimeMillis());
+        });
+        ScheduledTaskService service = new ScheduledTaskService(repository, bots, chats, turns, events);
+        String targetId = chatRepository.createThread("frontend", "报告", null).getId();
+        String otherBotThreadId = chatRepository.createThread("backend", "其他 Bot", null).getId();
+        ScheduledTaskDto input = daily("Summarize new PRs");
+        input.setResultThreadId(otherBotThreadId);
+        assertThatThrownBy(() -> service.create("frontend", input)).isInstanceOf(ChatException.class);
+
+        input.setResultThreadId(targetId);
+        ScheduledTaskVo task = service.create("frontend", input);
+        assertThat(task.getResultThreadId()).isEqualTo(targetId);
+        ScheduleRunVo run = service.runNow("frontend", task.getId());
+        input.setResultThreadId(null);
+        assertThat(service.update("frontend", task.getId(), input).getResultThreadId()).isNull();
+        AgentTurnRecord turn = turnRepository.find(run.getTurnId()).orElseThrow();
+        turnRepository.settle(turn, "completed", null, "今天有 3 个新 PR。", List.of());
+        if (!restartBeforeDelivery) {
+            events.publish(new AgentEventRecord(1L, run.getTurnId(), run.getThreadId(),
+                    "turn.completed", Map.of(), 1L));
+            assertThat(chatRepository.messages(targetId)).hasSize(1);
+        }
+        service.stop();
+
+        ScheduledTaskRepository reopened = new ScheduledTaskRepository(database);
+        ScheduledTaskService restarted = new ScheduledTaskService(reopened, bots, chats, turns, events);
+        restarted.tick();
+        restarted.tick();
+
+        assertThat(chatRepository.messages(targetId)).singleElement().satisfies(message -> {
+            assertThat(message.getKind()).isEqualTo("automation_result");
+            assertThat(message.getText()).contains("今天有 3 个新 PR。");
+            assertThat(message.getSourceThreadId()).isEqualTo(run.getThreadId());
+        });
+        assertThat(turnRepository.events(targetId, 0)).extracting(AgentEventRecord::getType)
+                .containsExactly("automation.result");
+        assertThat(chatRepository.messages(otherBotThreadId)).isEmpty();
+        assertThat(restarted.runs("frontend", task.getId()).getFirst().getStatus()).isEqualTo("completed");
+        chatRepository.deleteThread(run.getThreadId());
+        assertThat(chatRepository.messages(targetId)).extracting(ChatMessageRecord::getSourceThreadId)
+                .containsExactly((String) null);
+        restarted.stop();
+    }
+
+    @Test
+    void listsWaitingAndFailedRunsAndPersistsDismissal() throws Exception {
+        String database = temp.resolve("inbox.db").toString();
+        BotRepository botRepository = new BotRepository(database);
+        ChatRepository chatRepository = new ChatRepository(database);
+        AgentTurnRepository turnRepository = new AgentTurnRepository(database, new ObjectMapper());
+        ScheduledTaskRepository repository = new ScheduledTaskRepository(database);
+        BotService bots = mock(BotService.class);
+        when(bots.get("frontend")).thenReturn(botRepository.find("frontend").orElseThrow());
+        AgentEventBroker events = new AgentEventBroker();
+        AgentTurnService turns = mock(AgentTurnService.class);
+        when(turns.startAutomation(eq("frontend"), anyString(), anyString())).thenAnswer(invocation -> {
+            String threadId = invocation.getArgument(1);
+            return turnRepository.create(threadId, threadId, null, System.currentTimeMillis());
+        });
+        ScheduledTaskService service = new ScheduledTaskService(repository, bots,
+                new ChatService(bots, chatRepository, turnRepository), turns, events);
+        ScheduledTaskVo task = service.create("frontend", daily("Check tasks"));
+        ScheduleRunVo failed = service.runNow("frontend", task.getId());
+        events.publish(new AgentEventRecord(1L, failed.getTurnId(), failed.getThreadId(),
+                "turn.failed", Map.of("message", "连接已过期"), 1L));
+        ScheduleRunVo waiting = service.runNow("frontend", task.getId());
+        events.publish(new AgentEventRecord(2L, waiting.getTurnId(), waiting.getThreadId(),
+                "approval.requested", Map.of(), 2L));
+
+        assertThat(service.inbox()).extracting(AutomationInboxItem::getThreadId)
+                .containsExactly(waiting.getThreadId(), failed.getThreadId());
+        assertThatThrownBy(() -> service.dismissFailure(waiting.getId())).isInstanceOf(ChatException.class);
+        MockMvc http = MockMvcBuilders.standaloneSetup(new AutomationInboxController(service)).build();
+        http.perform(get("/api/automation-inbox"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].threadId").value(waiting.getThreadId()))
+                .andExpect(jsonPath("$.data[1].error").value("连接已过期"));
+        http.perform(post("/api/automation-inbox/{runId}/dismiss", failed.getId())).andExpect(status().isOk());
+        assertThat(service.inbox()).extracting(AutomationInboxItem::getId).containsExactly(waiting.getId());
+        assertThat(service.runs("frontend", task.getId())).extracting(ScheduleRunVo::getId).contains(failed.getId());
+        events.publish(new AgentEventRecord(3L, waiting.getTurnId(), waiting.getThreadId(),
+                "approval.resolved", Map.of(), 3L));
+        assertThat(new ScheduledTaskRepository(database).inbox(100)).extracting(AutomationInboxItem::getId)
+                .containsExactly(waiting.getId());
+        service.stop();
+    }
 
     @Test
     void runsADueTaskInItsOwnThreadAndClosesTheRunFromTurnEvents() {

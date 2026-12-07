@@ -7,6 +7,8 @@ import lombok.Setter;
 @Setter
 public final class ScheduleRunRecord {
 
+    private String resultThreadId;
+
     private String id;
     private String scheduleId;
     private String botId;

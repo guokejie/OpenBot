@@ -45,7 +45,8 @@ public class ChatRepository {
               role TEXT NOT NULL,
               kind TEXT NOT NULL,
               text TEXT NOT NULL,
-              created_at INTEGER NOT NULL
+              created_at INTEGER NOT NULL,
+              source_thread_id TEXT
             );
             """;
     private static final String ATTACHMENT_TABLE = """
@@ -195,7 +196,7 @@ public class ChatRepository {
             Connection connection, String threadId, String role, String text, List<ChatFile> files
     ) throws SQLException {
         ChatMessageRecord message = new ChatMessageRecord(
-                UUID.randomUUID().toString(), threadId, role, "text", text, System.currentTimeMillis()
+                UUID.randomUUID().toString(), threadId, role, "text", text, System.currentTimeMillis(), null
         );
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO messages(id, thread_id, role, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?)")) {
@@ -428,6 +429,11 @@ public class ChatRepository {
                 }
             }
             for (String threadId : ids) {
+                try (PreparedStatement unlinkResults = connection.prepareStatement(
+                        "UPDATE messages SET source_thread_id = NULL WHERE source_thread_id = ?")) {
+                    unlinkResults.setString(1, threadId);
+                    unlinkResults.executeUpdate();
+                }
                 try (PreparedStatement attachments = connection.prepareStatement(
                         "DELETE FROM chat_attachments WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?)")) {
                     attachments.setString(1, threadId);
@@ -477,6 +483,11 @@ public class ChatRepository {
                 migrateLegacyThreads(connection);
             }
             statement.execute(MESSAGE_TABLE);
+            if (!hasColumn(connection, "messages", "source_thread_id")) {
+                statement.execute("ALTER TABLE messages ADD COLUMN source_thread_id TEXT");
+            }
+            statement.execute("CREATE INDEX IF NOT EXISTS messages_source_thread "
+                    + "ON messages(source_thread_id) WHERE source_thread_id IS NOT NULL");
             statement.execute(ATTACHMENT_TABLE);
             statement.execute("CREATE INDEX IF NOT EXISTS chat_attachments_message ON chat_attachments(message_id)");
             statement.execute("CREATE INDEX IF NOT EXISTS bot_threads_bot_updated "
@@ -568,7 +579,8 @@ public class ChatRepository {
                 row.getString("role"),
                 row.getString("kind"),
                 row.getString("text"),
-                row.getLong("created_at")
+                row.getLong("created_at"),
+                row.getString("source_thread_id")
         );
     }
 

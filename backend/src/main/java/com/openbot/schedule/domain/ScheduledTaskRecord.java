@@ -12,6 +12,7 @@ public final class ScheduledTaskRecord {
     private String name;
     private String prompt;
     private String workspacePath;
+    private String resultThreadId;
     private String kind;
     private String runAt;
     private String timeOfDay;

@@ -10,12 +10,15 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
+import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.common.persistence.SqliteConnections;
 import com.openbot.schedule.domain.ScheduleRunRecord;
 import com.openbot.schedule.domain.ScheduledTaskRecord;
+import com.openbot.schedule.vo.AutomationInboxItem;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 
@@ -29,6 +32,7 @@ public class ScheduledTaskRepository {
               name TEXT NOT NULL,
               prompt TEXT NOT NULL,
               workspace_path TEXT,
+              result_thread_id TEXT,
               kind TEXT NOT NULL,
               run_at TEXT,
               time_of_day TEXT,
@@ -57,7 +61,10 @@ public class ScheduledTaskRepository {
               scheduled_for INTEGER NOT NULL,
               started_at INTEGER NOT NULL,
               finished_at INTEGER,
-              error TEXT
+              error TEXT,
+              result_thread_id TEXT,
+              result_delivered_at INTEGER,
+              dismissed_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS scheduled_tasks_due
               ON scheduled_tasks(enabled, next_run_at);
@@ -132,8 +139,8 @@ public class ScheduledTaskRepository {
                 INSERT INTO scheduled_tasks
                 (id, bot_id, name, prompt, workspace_path, kind, run_at, time_of_day, weekday, cron_expression,
                  event_type, payload_filter, trigger_token, timezone, enabled, next_run_at, last_run_at,
-                 created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 created_at, updated_at, result_thread_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """;
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -150,7 +157,7 @@ public class ScheduledTaskRepository {
                 UPDATE scheduled_tasks SET name = ?, prompt = ?, workspace_path = ?, kind = ?, run_at = ?,
                   time_of_day = ?, weekday = ?, cron_expression = ?, event_type = ?, payload_filter = ?,
                   trigger_token = ?, timezone = ?, enabled = ?, next_run_at = ?, last_run_at = ?,
-                  updated_at = ? WHERE id = ?
+                  updated_at = ?, result_thread_id = ? WHERE id = ?
                 """;
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -170,7 +177,8 @@ public class ScheduledTaskRepository {
             setNullableLong(statement, 14, task.getNextRunAt());
             setNullableLong(statement, 15, task.getLastRunAt());
             statement.setLong(16, task.getUpdatedAt());
-            statement.setString(17, task.getId());
+            statement.setString(17, task.getResultThreadId());
+            statement.setString(18, task.getId());
             if (statement.executeUpdate() == 0) {
                 throw new ChatException(ChatException.Reason.NOT_FOUND, "自动化不存在");
             }
@@ -273,8 +281,8 @@ public class ScheduledTaskRepository {
         String sql = """
                 INSERT INTO schedule_runs
                 (id, schedule_id, bot_id, thread_id, turn_id, status, trigger_source, trigger_payload,
-                 delivery_id, scheduled_for, started_at, finished_at, error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 delivery_id, scheduled_for, started_at, finished_at, error, result_thread_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """;
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -291,8 +299,21 @@ public class ScheduledTaskRepository {
             statement.setLong(11, run.getStartedAt());
             setNullableLong(statement, 12, run.getFinishedAt());
             statement.setString(13, run.getError());
+            statement.setString(14, run.getResultThreadId());
             statement.executeUpdate();
             return run;
+        } catch (SQLException exception) {
+            throw failure(exception);
+        }
+    }
+
+    public void attachRunThread(String runId, String threadId) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "UPDATE schedule_runs SET thread_id = ? WHERE id = ?")) {
+            statement.setString(1, threadId);
+            statement.setString(2, runId);
+            statement.executeUpdate();
         } catch (SQLException exception) {
             throw failure(exception);
         }
@@ -324,6 +345,157 @@ public class ScheduledTaskRepository {
             statement.executeUpdate();
         } catch (SQLException exception) {
             throw failure(exception);
+        }
+    }
+
+    public List<AutomationInboxItem> inbox(int limit) {
+        String sql = """
+                SELECT r.id, r.bot_id, b.name AS bot_name, s.name AS automation_name,
+                       t.id AS thread_id, r.status, r.error, r.started_at, r.finished_at
+                FROM schedule_runs r
+                JOIN scheduled_tasks s ON s.id = r.schedule_id
+                JOIN bots b ON b.id = r.bot_id
+                LEFT JOIN bot_threads t ON t.id = r.thread_id AND t.bot_id = r.bot_id
+                WHERE r.status IN ('waiting', 'failed') AND r.dismissed_at IS NULL
+                ORDER BY (r.status = 'waiting') DESC, COALESCE(r.finished_at, r.started_at) DESC, r.id
+                LIMIT ?
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<AutomationInboxItem> items = new ArrayList<>();
+                while (rows.next()) {
+                    long finished = rows.getLong("finished_at");
+                    long occurredAt = rows.wasNull() ? rows.getLong("started_at") : finished;
+                    items.add(new AutomationInboxItem(rows.getString("id"), rows.getString("bot_id"),
+                            rows.getString("bot_name"), rows.getString("automation_name"), rows.getString("thread_id"),
+                            rows.getString("status"), rows.getString("error"), occurredAt));
+                }
+                return items;
+            }
+        } catch (SQLException exception) {
+            throw failure(exception);
+        }
+    }
+
+    public boolean dismissFailure(String runId) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement("""
+                     UPDATE schedule_runs SET dismissed_at = COALESCE(dismissed_at, ?)
+                     WHERE id = ? AND status = 'failed'
+                     """)) {
+            statement.setLong(1, System.currentTimeMillis());
+            statement.setString(2, runId);
+            return statement.executeUpdate() > 0;
+        } catch (SQLException exception) {
+            throw failure(exception);
+        }
+    }
+
+    public List<String> pendingResultIds(int limit) {
+        String sql = """
+                SELECT r.id FROM schedule_runs r
+                JOIN agent_turns a ON a.id = r.turn_id AND a.thread_id = r.thread_id
+                WHERE r.result_thread_id IS NOT NULL AND r.result_delivered_at IS NULL AND a.status = 'completed'
+                ORDER BY a.updated_at, r.id LIMIT ?
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, limit);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<String> ids = new ArrayList<>();
+                while (rows.next()) {
+                    ids.add(rows.getString("id"));
+                }
+                return ids;
+            }
+        } catch (SQLException exception) {
+            throw failure(exception);
+        }
+    }
+
+    public Optional<AgentEventRecord> deliverResult(String runId) {
+        long now = System.currentTimeMillis();
+        try (Connection connection = open()) {
+            connection.setAutoCommit(false);
+            try {
+                if (!markResultDelivered(connection, runId, now)) {
+                    connection.rollback();
+                    return Optional.empty();
+                }
+                AgentEventRecord event = insertResultMessage(connection, runId, now);
+                connection.commit();
+                return Optional.ofNullable(event);
+            } catch (SQLException exception) {
+                connection.rollback();
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw failure(exception);
+        }
+    }
+
+    private boolean markResultDelivered(Connection connection, String runId, long now) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                UPDATE schedule_runs
+                SET result_delivered_at = ?, status = 'completed', error = NULL,
+                    finished_at = COALESCE((SELECT updated_at FROM agent_turns WHERE id = schedule_runs.turn_id), finished_at)
+                WHERE id = ? AND result_thread_id IS NOT NULL AND result_delivered_at IS NULL
+                  AND EXISTS (SELECT 1 FROM agent_turns a
+                              WHERE a.id = schedule_runs.turn_id AND a.thread_id = schedule_runs.thread_id
+                                AND a.status = 'completed')
+                """)) {
+            statement.setLong(1, now);
+            statement.setString(2, runId);
+            return statement.executeUpdate() > 0;
+        }
+    }
+
+    private AgentEventRecord insertResultMessage(Connection connection, String runId, long now) throws SQLException {
+        String sql = """
+                INSERT INTO messages (id, thread_id, role, kind, text, created_at, source_thread_id)
+                SELECT 'automation-result-' || r.id, target.id, 'assistant', 'automation_result',
+                       s.name || char(10) || CASE WHEN trim(a.answer_text) = '' THEN '自动化已完成。'
+                            WHEN length(a.answer_text) > 2000 THEN substr(a.answer_text, 1, 2000) || '…'
+                            ELSE a.answer_text END,
+                       ?, source.id
+                FROM schedule_runs r
+                JOIN scheduled_tasks s ON s.id = r.schedule_id
+                JOIN agent_turns a ON a.id = r.turn_id AND a.thread_id = r.thread_id
+                JOIN bot_threads source ON source.id = r.thread_id AND source.bot_id = r.bot_id
+                JOIN bot_threads target ON target.id = r.result_thread_id AND target.bot_id = r.bot_id
+                WHERE r.id = ? AND target.id <> source.id
+                RETURNING thread_id
+                """;
+        String targetId;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, now);
+            statement.setString(2, runId);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    return null;
+                }
+                targetId = rows.getString("thread_id");
+            }
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE bot_threads SET updated_at = MAX(updated_at, ?) WHERE id = ?")) {
+            statement.setLong(1, now);
+            statement.setString(2, targetId);
+            statement.executeUpdate();
+        }
+        try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO agent_events (turn_id, thread_id, type, data, created_at)
+                VALUES (?, ?, 'automation.result', '{}', ?) RETURNING id
+                """)) {
+            statement.setString(1, runId);
+            statement.setString(2, targetId);
+            statement.setLong(3, now);
+            try (ResultSet rows = statement.executeQuery()) {
+                rows.next();
+                return new AgentEventRecord(rows.getLong("id"), runId, targetId, "automation.result", Map.of(), now);
+            }
         }
     }
 
@@ -452,9 +624,15 @@ public class ScheduledTaskRepository {
             ensureColumn(connection, "scheduled_tasks", "event_type", "TEXT");
             ensureColumn(connection, "scheduled_tasks", "payload_filter", "TEXT");
             ensureColumn(connection, "scheduled_tasks", "trigger_token", "TEXT");
+            ensureColumn(connection, "scheduled_tasks", "result_thread_id", "TEXT");
             ensureColumn(connection, "schedule_runs", "trigger_source", "TEXT NOT NULL DEFAULT 'schedule'");
             ensureColumn(connection, "schedule_runs", "trigger_payload", "TEXT");
             ensureColumn(connection, "schedule_runs", "delivery_id", "TEXT");
+            ensureColumn(connection, "schedule_runs", "result_thread_id", "TEXT");
+            ensureColumn(connection, "schedule_runs", "result_delivered_at", "INTEGER");
+            ensureColumn(connection, "schedule_runs", "dismissed_at", "INTEGER");
+            statement.execute("CREATE INDEX IF NOT EXISTS schedule_runs_pending_results ON schedule_runs(turn_id) "
+                    + "WHERE result_thread_id IS NOT NULL AND result_delivered_at IS NULL");
             statement.execute("CREATE UNIQUE INDEX IF NOT EXISTS scheduled_tasks_trigger_token "
                     + "ON scheduled_tasks(trigger_token) WHERE trigger_token IS NOT NULL");
             statement.execute("CREATE UNIQUE INDEX IF NOT EXISTS schedule_runs_delivery "
@@ -488,6 +666,7 @@ public class ScheduledTaskRepository {
         setNullableLong(statement, 17, task.getLastRunAt());
         statement.setLong(18, task.getCreatedAt());
         statement.setLong(19, task.getUpdatedAt());
+        statement.setString(20, task.getResultThreadId());
     }
 
     private ScheduledTaskRecord readTask(ResultSet row) throws SQLException {
@@ -497,7 +676,7 @@ public class ScheduledTaskRepository {
         Long nextRunAt = row.wasNull() ? null : next;
         long last = row.getLong("last_run_at");
         Long lastRunAt = row.wasNull() ? null : last;
-        return new ScheduledTaskRecord(
+        ScheduledTaskRecord task = new ScheduledTaskRecord(
                 row.getString("id"),
                 row.getString("bot_id"),
                 row.getString("name"),
@@ -518,12 +697,14 @@ public class ScheduledTaskRepository {
                 row.getLong("created_at"),
                 row.getLong("updated_at")
         );
+        task.setResultThreadId(row.getString("result_thread_id"));
+        return task;
     }
 
     private ScheduleRunRecord readRun(ResultSet row) throws SQLException {
         long finished = row.getLong("finished_at");
         Long finishedAt = row.wasNull() ? null : finished;
-        return new ScheduleRunRecord(
+        ScheduleRunRecord run = new ScheduleRunRecord(
                 row.getString("id"),
                 row.getString("schedule_id"),
                 row.getString("bot_id"),
@@ -538,6 +719,8 @@ public class ScheduledTaskRepository {
                 finishedAt,
                 row.getString("error")
         );
+        run.setResultThreadId(row.getString("result_thread_id"));
+        return run;
     }
 
     private static void setNullableLong(PreparedStatement statement, int index, Long value) throws SQLException {
