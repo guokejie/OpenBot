@@ -1,11 +1,14 @@
 package com.openbot.bot.controller;
 
 import java.util.List;
+import java.util.Map;
 
 import com.openbot.bot.dto.CreateBotDto;
 import com.openbot.bot.dto.UpdateBotDto;
 import com.openbot.bot.service.BotService;
 import com.openbot.bot.vo.BotVo;
+import com.openbot.chat.domain.ChatMessagePreview;
+import com.openbot.chat.service.ChatService;
 import com.openbot.common.ApiResponse;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -16,14 +19,21 @@ import org.springframework.web.bind.annotation.*;
 public class BotController {
 
     private final BotService botService;
+    private final ChatService chats;
 
-    public BotController(BotService botService) {
+    public BotController(BotService botService, ChatService chats) {
         this.botService = botService;
+        this.chats = chats;
     }
 
     @GetMapping
     public ApiResponse<List<BotVo>> list() {
         return ApiResponse.success(botService.list().stream().map(BotVo::from).toList());
+    }
+
+    @GetMapping("/message-previews")
+    public ApiResponse<Map<String, ChatMessagePreview>> messagePreviews() {
+        return ApiResponse.success(chats.latestBotMessages());
     }
 
     @GetMapping("/{id}")

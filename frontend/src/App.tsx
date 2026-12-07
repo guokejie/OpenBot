@@ -11,10 +11,12 @@ import ConversationDialog from './ConversationDialog'
 import ConversationSwitcher from './ConversationSwitcher'
 import DeleteBotDialog from './DeleteBotDialog'
 import DeleteConversationDialog from './DeleteConversationDialog'
+import DeleteRoomDialog from './DeleteRoomDialog'
 import EditBotDialog from './EditBotDialog'
 import MarkdownMessage from './MarkdownMessage'
 import ProjectRoomView from './ProjectRoomView'
 import RoomSettingsDialog from './RoomSettingsDialog'
+import RoomMembersAvatar from './RoomMembersAvatar'
 import { roomUrl, type ProjectRoom, type RoomSettings } from './projectRooms'
 import { apiRequest, errorMessage } from './apiRequest'
 import QuestionCard, { readQuestions } from './QuestionCard'
@@ -25,6 +27,7 @@ import TurnReceiptCard from './TurnReceiptCard'
 import WorkspaceDialog from './WorkspaceDialog'
 import { useConnectors } from './useConnectors'
 import { useBots, type Bot } from './useBots'
+import { messagePreview, useBotMessagePreviews, type BotMessagePreview } from './useBotMessagePreviews'
 import {
   attachmentUrl,
   useChatThread,
@@ -89,18 +92,34 @@ const healthLabels = {
   offline: '后端未连接',
 }
 
-const providerLabels: Record<string, string> = {
-  codex: 'Codex',
-  kimi: 'Kimi',
-}
-
 function looksLikeMarkdownDocument(text: string): boolean {
   return /(^|\n)(?: {0,3}(?:#{1,6}\s|>|[-*+]\s|\d+\.\s)|\s*```|\s*\|.+\|)/.test(text)
 }
 
-function botAiLabel(bot: Bot): string {
-  if (!bot.aiProviderId || !bot.aiModel) return '未配置 AI'
-  return `${providerLabels[bot.aiProviderId] ?? bot.aiProviderId} · ${bot.aiModel}`
+function sidebarTime(timestamp: number) {
+  return new Intl.DateTimeFormat('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(timestamp)
+}
+
+function BotChatLabel({ name, preview }: { name: string, preview?: BotMessagePreview | null }) {
+  const timestamp = preview ? new Date(preview.createdAt) : null
+  const text = preview ? preview.text.replace(/\s+/g, ' ').trim() || '消息' : preview === null ? '暂无消息' : ''
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{name}</span>
+        {timestamp && (
+          <time dateTime={timestamp.toISOString()} title={timestamp.toLocaleString('zh-CN')} className="shrink-0 text-[10px] text-[#64665e]">
+            {sidebarTime(timestamp.getTime())}
+          </time>
+        )}
+      </span>
+      <span title={preview ? text : undefined} className="mt-0.5 block truncate pr-11 text-[11px] text-[#64665e]">{text}</span>
+    </span>
+  )
 }
 
 export default function App() {
@@ -115,6 +134,8 @@ export default function App() {
     setCoordinator,
     deleteBot,
   } = useBots()
+  const [rooms, setRooms] = useState<ProjectRoom[]>([])
+  const [roomListError, setRoomListError] = useState('')
   const roomListGeneration = useRef(0)
   const [activeRoomId, setActiveRoomId] = useState(() => sessionStorage.getItem('openbot.activeRoom') ?? '')
   const [roomEditor, setRoomEditor] = useState<ProjectRoom | 'new' | null>(null)
@@ -123,11 +144,13 @@ export default function App() {
   const [botQuery, setBotQuery] = useState('')
   const [createBotOpen, setCreateBotOpen] = useState(false)
   const [botMenuId, setBotMenuId] = useState<string | null>(null)
+  const [roomMenuId, setRoomMenuId] = useState<string | null>(null)
   const [editBotId, setEditBotId] = useState<string | null>(null)
   const [editBotTab, setEditBotTab] = useState<'general' | 'advanced'>('general')
   const [deleteTarget, setDeleteTarget] = useState<Bot | null>(null)
   const [conversationDialog, setConversationDialog] = useState<'new' | ConversationSummary | null>(null)
   const [deleteConversation, setDeleteConversation] = useState<ConversationSummary | null>(null)
+  const [deleteRoomTarget, setDeleteRoomTarget] = useState<ProjectRoom | null>(null)
   const [botActionError, setBotActionError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<File[]>([])
@@ -155,6 +178,21 @@ export default function App() {
   const editBot = bots.find((bot) => bot.id === editBotId)
   const activeBot = bots.find((bot) => bot.id === activeBotId) ?? bots[0] ?? null
   const chat = useChatThread(activeBot?.id)
+  const latestMessage = chat.thread?.messages.at(-1)
+  const confirmedMessage = latestMessage?.id.startsWith('pending-')
+    ? chat.thread?.messages.at(-2)
+    : latestMessage
+  const botMessagePreviews = useBotMessagePreviews(bots, sidebarOpen && !botsLoading, confirmedMessage?.id, chat.conversations)
+  const openChatPreview = chat.thread?.botId === activeBot?.id && !chat.thread?.archived
+    ? messagePreview(confirmedMessage)
+    : null
+
+  function previewForBot(botId: string) {
+    const preview = botMessagePreviews[botId]
+    return botId === activeBot?.id && openChatPreview && (!preview || openChatPreview.createdAt > preview.createdAt)
+      ? openChatPreview
+      : preview
+  }
   const composerScope = `${activeBot?.id ?? ''}/${chat.activeThreadId ?? ''}`
   const composerScopeRef = useRef(composerScope)
   composerScopeRef.current = composerScope
@@ -166,9 +204,14 @@ export default function App() {
     const generation = roomListGeneration.current
     void apiRequest<ProjectRoom[]>('/api/rooms', 'GET', request.signal).then((result) => {
       if (request.signal.aborted || roomListGeneration.current !== generation) return
+      setRooms(result)
       setActiveRoomId((current) => result.some((room) => room.id === current) ? current : '')
+      setRoomListError('')
     }).catch((cause) => {
-      if (!request.signal.aborted) setActiveRoomId('')
+      if (!request.signal.aborted) {
+        setActiveRoomId('')
+        setRoomListError(errorMessage(cause))
+      }
     })
     return () => request.abort()
   }, [health])
@@ -178,6 +221,7 @@ export default function App() {
   }, [activeRoomId])
 
   function selectRoom(id: string) {
+    setRoomMenuId(null)
     setActiveRoomId(id)
     if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
   }
@@ -187,8 +231,16 @@ export default function App() {
     const path = roomEditor === 'new' ? '/api/rooms' : roomUrl(roomEditor.id)
     const saved = await apiRequest<ProjectRoom>(path, roomEditor === 'new' ? 'POST' : 'PUT', undefined, JSON.stringify(input))
     roomListGeneration.current++
+    setRooms((current) => [saved, ...current.filter((room) => room.id !== saved.id)])
     setRoomEditor(null)
     selectRoom(saved.id)
+  }
+
+  async function deleteRoom(room: ProjectRoom) {
+    await apiRequest<boolean>(roomUrl(room.id), 'DELETE')
+    setRooms((current) => current.filter((candidate) => candidate.id !== room.id))
+    if (activeRoomId === room.id) setActiveRoomId('')
+    setRoomMenuId(null)
   }
 
   useEffect(() => {
@@ -210,6 +262,9 @@ export default function App() {
       .toLowerCase()
       .includes(normalizedBotQuery))
     : bots
+  const filteredRooms = normalizedBotQuery
+    ? rooms.filter((room) => room.name.toLowerCase().includes(normalizedBotQuery))
+    : rooms
 
   useEffect(() => {
     if (activeBot && activeBot.id === activeBotId) sessionStorage.setItem('openbot.activeBot', activeBotId)
@@ -341,6 +396,7 @@ export default function App() {
   }
 
   function selectBot(id: string) {
+    setRoomMenuId(null)
     setActiveRoomId('')
     if (id !== activeBotId) {
       setActiveBotId(id)
@@ -720,13 +776,14 @@ export default function App() {
             </button>
 
             <nav aria-label="Bot 列表" className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              {roomListError && <p role="status" className="px-2 pb-2 text-[11px] text-[#8d3e35]">{roomListError}</p>}
               <div className="mb-1.5 flex items-center justify-between px-2">
                 <h2 className="text-[11px] font-medium text-[#686a61]">Bot</h2>
                 <div className="flex items-center gap-0.5">
                   <button
                     type="button"
-                    aria-label={botSearchOpen ? '关闭 Bot 搜索' : '搜索 Bot'}
-                    title={botSearchOpen ? '关闭搜索' : '搜索 Bot'}
+                    aria-label={botSearchOpen ? '关闭搜索' : '搜索 Bot 和群聊'}
+                    title={botSearchOpen ? '关闭搜索' : '搜索'}
                     aria-expanded={botSearchOpen}
                     aria-controls="bot-search"
                     onClick={() => {
@@ -760,8 +817,8 @@ export default function App() {
                         setBotSearchOpen(false)
                       }
                     }}
-                    aria-label="搜索 Bot"
-                    placeholder="搜索 Bot"
+                    aria-label="搜索 Bot 和群聊"
+                    placeholder="搜索 Bot 和群聊"
                     className="min-w-0 flex-1 bg-transparent text-[11px] outline-none placeholder:text-[#8a8c83]"
                   />
                 </label>
@@ -778,15 +835,12 @@ export default function App() {
                       type="button"
                       aria-current={!activeRoomId && bot.id === activeBotId ? 'true' : undefined}
                       onClick={() => selectBot(bot.id)}
-                      className="flex w-full items-center gap-2 rounded-[11px] px-2 py-2.5 pr-12 text-left transition-colors hover:bg-[#e8e8e4] aria-[current=true]:bg-[#e4e4e0]"
+                      className="flex w-full items-center gap-2 rounded-[11px] px-2 py-2.5 text-left transition-colors hover:bg-[#e8e8e4] aria-[current=true]:bg-[#e4e4e0]"
                     >
                       <BotAvatar bot={bot} crowned={bot.coordinator} className="size-8 text-base" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[12px] font-semibold">{bot.name}</span>
-                        <span className="mt-0.5 block truncate text-[11px] text-[#64665e]">{bot.coordinator ? '主 Bot · ' : ''}{botAiLabel(bot)}</span>
-                      </span>
+                      <BotChatLabel name={bot.name} preview={previewForBot(bot.id)} />
                     </button>
-                    <div className="absolute top-1.5 right-1 flex items-center gap-0.5 rounded-md bg-[#e1e2da]/90 px-0.5 aria-[current=true]:bg-transparent">
+                    <div className="absolute right-1 bottom-1.5 flex items-center gap-0.5 rounded-md bg-[#e1e2da]/90 px-0.5 aria-[current=true]:bg-transparent">
                       <button
                         type="button"
                         aria-label={bot.pinned ? `取消置顶 ${bot.name}` : `置顶 ${bot.name}`}
@@ -897,8 +951,77 @@ export default function App() {
                     )}
                   </li>
                 ))}
-                {normalizedBotQuery && bots.length > 0 && filteredBots.length === 0 && (
-                  <li className="px-2 py-4 text-center text-[11px] leading-5 text-[#777a70]">没有找到匹配的 Bot</li>
+                {filteredRooms.map((room) => (
+                  <li key={`room-${room.id}`} className="relative">
+                    <div className={`group/room flex items-center rounded-[11px] pr-1 transition-colors ${
+                      activeRoomId === room.id ? 'bg-[#e4e4e0]' : 'hover:bg-[#e8e8e4]'
+                    }`}>
+                      <button
+                        type="button"
+                        aria-current={activeRoomId === room.id ? 'true' : undefined}
+                        aria-label={`打开群聊 ${room.name}`}
+                        onClick={() => selectRoom(room.id)}
+                        className="flex min-w-0 flex-1 items-center gap-2 py-2 pl-2 text-left"
+                      >
+                        <RoomMembersAvatar room={room} bots={bots} />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="min-w-0 flex-1 truncate text-[12px] font-semibold">{room.name}</span>
+                            <time dateTime={new Date(room.updatedAt).toISOString()} className="shrink-0 text-[10px] text-[#95968f]">
+                              {sidebarTime(room.updatedAt)}
+                            </time>
+                          </span>
+                          <span className="mt-0.5 block truncate text-[11px] text-[#64665e]">{room.memberIds.length} 个 Bot</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`${room.name} 的更多操作`}
+                        title="更多"
+                        aria-haspopup="menu"
+                        aria-expanded={roomMenuId === room.id}
+                        onClick={() => setRoomMenuId((current) => current === room.id ? null : room.id)}
+                        className="grid size-6 shrink-0 place-items-center rounded-md text-[#74776d] hover:bg-[#deded9] hover:text-[#34372f]"
+                      >
+                        <svg viewBox="0 0 20 20" className="size-3.5" fill="currentColor" aria-hidden="true">
+                          <circle cx="4" cy="10" r="1.4" />
+                          <circle cx="10" cy="10" r="1.4" />
+                          <circle cx="16" cy="10" r="1.4" />
+                        </svg>
+                      </button>
+                    </div>
+                    {roomMenuId === room.id && (
+                      <div role="menu" aria-label={`${room.name} 的更多操作`}
+                        className="absolute top-10 right-0 z-50 w-[142px] rounded-xl border border-[#deded7] bg-[#fffefa] p-1 text-[#292b25] shadow-[0_10px_28px_#24251c30]">
+                        <button type="button" role="menuitem"
+                          onClick={() => {
+                            setRoomMenuId(null)
+                            setRoomEditor(room)
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-[#efefe9]">
+                          <svg viewBox="0 0 20 20" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                            <path d="m4 14 1-4 8-8 5 5-8 8-4 1-2-2Z" strokeLinejoin="round" />
+                            <path d="m11 4 5 5" />
+                          </svg>
+                          编辑群聊
+                        </button>
+                        <button type="button" role="menuitem"
+                          onClick={() => {
+                            setRoomMenuId(null)
+                            setDeleteRoomTarget(room)
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] text-[#9b332a] hover:bg-[#fff0eb]">
+                          <svg viewBox="0 0 20 20" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                            <path d="M4 6h12M8 3h4l1 3H7l1-3ZM6 6l.6 11h6.8L14 6" strokeLinejoin="round" />
+                          </svg>
+                          删除群聊
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+                {normalizedBotQuery && (bots.length > 0 || rooms.length > 0) && filteredBots.length === 0 && filteredRooms.length === 0 && (
+                  <li className="px-2 py-4 text-center text-[11px] leading-5 text-[#777a70]">没有找到匹配的会话</li>
                 )}
               </ul>
             </nav>
@@ -1191,6 +1314,8 @@ export default function App() {
       )}
       {roomEditor && <RoomSettingsDialog key={roomEditor === 'new' ? 'new' : roomEditor.id}
         room={roomEditor === 'new' ? null : roomEditor} bots={bots} onSave={saveRoom} onClose={() => setRoomEditor(null)} />}
+      {deleteRoomTarget && <DeleteRoomDialog room={deleteRoomTarget} onClose={() => setDeleteRoomTarget(null)}
+        onDelete={() => deleteRoom(deleteRoomTarget)} />}
       {connectorsOpen && (
         <ConnectorDialog
           connectors={connectors}

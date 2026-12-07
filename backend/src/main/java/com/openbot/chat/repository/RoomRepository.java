@@ -130,6 +130,60 @@ public class RoomRepository {
         });
     }
 
+    public void delete(String id) {
+        write(connection -> {
+            get(connection, id);
+            try (PreparedStatement active = connection.prepareStatement("""
+                    SELECT 1 FROM project_room_steps s LEFT JOIN agent_turns t ON t.id = s.turn_id
+                    WHERE s.room_id = ? AND (s.status IN ('queued', 'running') OR t.status = 'running')
+                    LIMIT 1
+                    """)) {
+                active.setString(1, id);
+                try (ResultSet row = active.executeQuery()) {
+                    if (row.next()) throw conflict("请先等待群任务完成，或停止任务后再删除群聊");
+                }
+            }
+            List<String> threadIds = new ArrayList<>();
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT thread_id FROM project_room_steps WHERE room_id = ?")) {
+                statement.setString(1, id);
+                try (ResultSet rows = statement.executeQuery()) {
+                    while (rows.next()) threadIds.add(rows.getString(1));
+                }
+            }
+            for (String threadId : threadIds) {
+                try (PreparedStatement jobs = connection.prepareStatement("""
+                        DELETE FROM delegation_jobs
+                        WHERE thread_id = ? OR batch_id IN (
+                          SELECT id FROM delegation_batches WHERE source_thread = ?
+                        )
+                        """)) {
+                    jobs.setString(1, threadId);
+                    jobs.setString(2, threadId);
+                    jobs.executeUpdate();
+                }
+                try (PreparedStatement batches = connection.prepareStatement(
+                        "DELETE FROM delegation_batches WHERE source_thread = ?")) {
+                    batches.setString(1, threadId);
+                    batches.executeUpdate();
+                }
+                ChatRepository.deleteThread(connection, threadId);
+            }
+            for (String sql : List.of(
+                    "DELETE FROM project_room_steps WHERE room_id = ?",
+                    "DELETE FROM project_room_requests WHERE room_id = ?",
+                    "DELETE FROM project_room_members WHERE room_id = ?",
+                    "DELETE FROM project_rooms WHERE id = ?"
+            )) {
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, id);
+                    statement.executeUpdate();
+                }
+            }
+            return null;
+        });
+    }
+
     public void enqueue(ProjectRoom room, String clientId, String text, List<BotRecord> targets, String workspace) {
         write(connection -> {
             String requestId = UUID.randomUUID().toString();

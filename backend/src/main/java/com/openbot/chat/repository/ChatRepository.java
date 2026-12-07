@@ -15,6 +15,7 @@ import java.util.UUID;
 import com.openbot.chat.domain.ChatAttachment;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.domain.ChatFile;
+import com.openbot.chat.domain.ChatMessagePreview;
 import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.common.persistence.SqliteConnections;
@@ -262,6 +263,39 @@ public class ChatRepository {
         return message;
     }
 
+    public Map<String, ChatMessagePreview> latestBotMessages() {
+        String sql = """
+                WITH latest_per_bot AS (
+                  SELECT t.bot_id, m.id, m.created_at,
+                         ROW_NUMBER() OVER (PARTITION BY t.bot_id ORDER BY m.created_at DESC, m.id DESC) AS position
+                  FROM bot_threads t JOIN messages m ON m.id = (
+                    SELECT id FROM messages WHERE thread_id = t.id ORDER BY created_at DESC, id DESC LIMIT 1
+                  )
+                  WHERE t.archived = 0
+                    AND NOT EXISTS (SELECT 1 FROM project_room_steps s WHERE s.thread_id = t.id)
+                )
+                SELECT latest.bot_id, latest.created_at,
+                       COALESCE(NULLIF(substr(ltrim(m.text, char(9, 10, 13, 32)), 1, 240), ''), (
+                         SELECT '[附件] ' || a.name FROM chat_attachments a WHERE a.message_id = m.id
+                         ORDER BY a.rowid LIMIT 1
+                       ), '') AS preview
+                FROM latest_per_bot latest JOIN messages m ON m.id = latest.id
+                WHERE latest.position = 1
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql);
+             ResultSet rows = statement.executeQuery()) {
+            Map<String, ChatMessagePreview> previews = new LinkedHashMap<>();
+            while (rows.next()) {
+                previews.put(rows.getString("bot_id"),
+                        new ChatMessagePreview(rows.getString("preview"), rows.getLong("created_at")));
+            }
+            return previews;
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
     public List<ChatMessageRecord> messages(String threadId) {
         String sql = """
                 SELECT m.*, a.id AS attachment_id, a.name AS attachment_name, length(a.content) AS attachment_size
@@ -466,12 +500,16 @@ public class ChatRepository {
         deleteThreadRows(connection, "bot_id = ?", botId);
     }
 
+    static void deleteThread(Connection connection, String threadId) throws SQLException {
+        deleteThreadRows(connection, "id = ?", threadId);
+    }
+
     public ChatThreadRecord thread(String threadId) {
         return findById(threadId)
                 .orElseThrow(() -> new ChatException(ChatException.Reason.NOT_FOUND, "对话不存在"));
     }
 
-    private void deleteThreadRows(Connection connection, String condition, String owner) throws SQLException {
+    private static void deleteThreadRows(Connection connection, String condition, String owner) throws SQLException {
         String select = "SELECT id FROM bot_threads WHERE " + condition;
         try (PreparedStatement selectThreads = connection.prepareStatement(select)) {
             selectThreads.setString(1, owner);

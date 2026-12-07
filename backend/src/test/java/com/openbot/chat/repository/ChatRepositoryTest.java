@@ -6,6 +6,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.Map;
+
+import com.openbot.chat.domain.ChatMessagePreview;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +17,47 @@ class ChatRepositoryTest {
 
     @TempDir
     Path temp;
+
+    @Test
+    void previewsTheLatestMessageAcrossOpenBotConversations() throws Exception {
+        Path database = temp.resolve("openbot.db");
+        ChatRepository repository = new ChatRepository(database.toString());
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database);
+             Statement statement = connection.createStatement()) {
+            statement.execute("""
+                    INSERT INTO bot_threads(id, bot_id, title, archived, created_at, updated_at) VALUES
+                      ('first', 'bot-1', '第一个会话', 0, 1, 20),
+                      ('second', 'bot-1', '第二个会话', 0, 2, 9),
+                      ('archived', 'bot-1', '归档会话', 1, 3, 10),
+                      ('room', 'bot-1', '群聊会话', 0, 4, 11),
+                      ('empty', 'bot-2', '空会话', 0, 5, 5),
+                      ('files', 'bot-3', '附件会话', 0, 6, 12)
+                    """);
+            statement.execute("""
+                    INSERT INTO project_room_steps(id, request_id, room_id, position, bot_id, bot_name, avatar, color, thread_id)
+                    VALUES ('step', 'request', 'room-1', 0, 'bot-1', 'Bot', '', '', 'room')
+                    """);
+            statement.execute("""
+                    INSERT INTO messages(id, thread_id, role, kind, text, created_at) VALUES
+                      ('m1', 'first', 'user', 'text', '较早的消息', 7),
+                      ('m2', 'second', 'user', 'text', '提问', 8),
+                      ('m3', 'second', 'assistant', 'text', '最新回复', 9),
+                      ('m4', 'archived', 'assistant', 'text', '归档消息', 10),
+                      ('m5', 'room', 'assistant', 'text', '群聊回复', 11),
+                      ('m6', 'files', 'user', 'text', '', 12)
+                    """);
+            statement.execute("INSERT INTO chat_attachments(id, message_id, name, content) VALUES ('a1', 'm6', '报告.md', X'')");
+        }
+
+        Map<String, ChatMessagePreview> previews = repository.latestBotMessages();
+        assertThat(previews).containsOnlyKeys("bot-1", "bot-3");
+        assertThat(previews.get("bot-1").getText()).isEqualTo("最新回复");
+        assertThat(previews.get("bot-1").getCreatedAt()).isEqualTo(9);
+        assertThat(previews.get("bot-3").getText()).isEqualTo("[附件] 报告.md");
+
+        repository.updateThread("second", "第二个会话", null, true);
+        assertThat(repository.latestBotMessages().get("bot-1").getText()).isEqualTo("较早的消息");
+    }
 
     @Test
     void migratesTheSingleConversationSchemaWithoutLosingHistory() throws Exception {
@@ -63,5 +107,6 @@ class ChatRepositoryTest {
                 });
         assertThat(repository.messages("thread-1")).extracting(message -> message.getText())
                 .containsExactly("保留我");
+        assertThat(repository.latestBotMessages().get("bot-1").getText()).isEqualTo("保留我");
     }
 }
