@@ -9,6 +9,7 @@ import com.openbot.common.ApiResponse;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -53,6 +54,12 @@ public class RoomController {
     @PostMapping("/{id}/messages/{requestId}/stop")
     public ApiResponse<View> stop(@PathVariable String id, @PathVariable String requestId) {
         return ApiResponse.success(rooms.stop(id, requestId));
+    }
+
+    @DeleteMapping("/{id}")
+    public ApiResponse<Boolean> delete(@PathVariable String id) {
+        rooms.delete(id);
+        return ApiResponse.success(true);
     }
 
     private ProjectRoom save(String id, Settings input) {

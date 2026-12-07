@@ -14,6 +14,7 @@ import com.openbot.chat.domain.AgentTurnRecord;
 import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.domain.ChatFile;
+import com.openbot.chat.domain.ChatMessagePreview;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.chat.dto.ChatThreadDto;
 import com.openbot.chat.dto.ChatThreadSummaryDto;
@@ -39,6 +40,10 @@ public class ChatService {
         this.bots = bots;
         this.chats = chats;
         this.turns = turns;
+    }
+
+    public Map<String, ChatMessagePreview> latestBotMessages() {
+        return chats.latestBotMessages();
     }
 
     public List<ChatThreadSummaryDto> threads(String botId, boolean includeArchived) {

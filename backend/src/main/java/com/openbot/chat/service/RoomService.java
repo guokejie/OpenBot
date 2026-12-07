@@ -22,7 +22,6 @@ import com.openbot.chat.domain.ProjectRoom.Step;
 import com.openbot.chat.domain.ProjectRoom.View;
 import com.openbot.chat.repository.RoomRepository;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -37,15 +36,12 @@ public class RoomService {
     private final BotService bots;
     private final AgentTurnService turns;
     private final ObjectMapper json;
-    private final Path workspaceRoot;
 
-    public RoomService(RoomRepository rooms, BotService bots, AgentTurnService turns, ObjectMapper json,
-                       @Value("${openbot.workspace-root:${user.home}/.openbot/workspaces}") String workspaceRoot) {
+    public RoomService(RoomRepository rooms, BotService bots, AgentTurnService turns, ObjectMapper json) {
         this.rooms = rooms;
         this.bots = bots;
         this.turns = turns;
         this.json = json;
-        this.workspaceRoot = Path.of(workspaceRoot).toAbsolutePath().normalize();
     }
 
     public List<ProjectRoom> list() {
@@ -104,9 +100,7 @@ public class RoomService {
                 ? room.getDefaultBotId() : members.keySet().iterator().next();
         List<BotRecord> targets = requested.isEmpty() ? List.of(members.get(fallback))
                 : requested.stream().distinct().map(members::get).toList();
-        String workspace = room.getWorkspacePath() == null ? workspaceRoot.resolve("rooms").resolve(roomId).toString()
-                : room.getWorkspacePath();
-        rooms.enqueue(room, clientId, text, targets, workspace);
+        rooms.enqueue(room, clientId, text, targets, room.getWorkspacePath());
         return rooms.view(roomId, null);
     }
 
@@ -131,6 +125,10 @@ public class RoomService {
         rooms.get(roomId);
         rooms.stop(roomId, requestId).forEach(step -> turns.cancelRoomStep(step.getTurnId()));
         return rooms.view(roomId, null);
+    }
+
+    public void delete(String roomId) {
+        rooms.delete(roomId);
     }
 
     @Scheduled(fixedDelay = 500)

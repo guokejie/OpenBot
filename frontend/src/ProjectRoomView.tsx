@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import BotAvatar from './BotAvatar'
 import RoomResponse from './RoomResponse'
+import RoomMembersAvatar from './RoomMembersAvatar'
 import { apiRequest, errorMessage } from './apiRequest'
 import { roomUrl, type ProjectRoom, type RoomRequest, type RoomSnapshot } from './projectRooms'
 import type { Bot } from './useBots'
@@ -13,6 +15,19 @@ interface Props {
 }
 
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
+
+function MentionAvatar({ bot, small = false }: { bot: Bot; small?: boolean }) {
+  return (
+    <span aria-hidden="true" className={`relative shrink-0 ${small ? 'size-6' : 'size-7'}`}>
+      <span className="block size-full overflow-hidden rounded-full bg-white ring-1 ring-[#deddd8]">
+        <BotAvatar bot={bot} className="size-full text-sm" />
+      </span>
+      <span className={`absolute -right-1 -bottom-1 grid place-items-center rounded-full border-2 border-white bg-[#e9e9e6] font-bold leading-none text-[#3e3f3a] shadow-sm ${small ? 'size-3.5 text-[7px]' : 'size-4 text-[8px]'}`}>
+        @
+      </span>
+    </span>
+  )
+}
 
 function mergeRequests(previous: RoomRequest[], incoming: RoomRequest[]) {
   const requests = new Map(previous.map((item) => [item.id, item]))
@@ -33,6 +48,8 @@ export default function ProjectRoomView({ id, bots, sidebarOpen, onToggleSidebar
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
   const scroll = useRef<HTMLDivElement>(null)
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const mentionAnchor = useRef<{ start: number; end: number } | null>(null)
   const keepAtEnd = useRef(true)
   const generation = useRef(0)
   const draftRequest = useRef<{ id: string; fingerprint: string } | null>(null)
@@ -79,6 +96,43 @@ export default function ProjectRoomView({ id, bots, sidebarOpen, onToggleSidebar
     generation.current++
     setRoom(snapshot.room)
     setRequests((current) => mergeRequests(current, snapshot.requests))
+  }
+
+  function updateDraft(value: string, cursor: number) {
+    setDraft(value)
+    const beforeCursor = value.slice(0, cursor)
+    const mention = beforeCursor.match(/(^|\s)@[^\s@]*$/)
+    if (!mention) {
+      mentionAnchor.current = null
+      setShowTargets(false)
+      return
+    }
+    const start = beforeCursor.lastIndexOf('@')
+    mentionAnchor.current = { start, end: cursor }
+    setShowTargets(true)
+  }
+
+  function addMention(bot: Bot) {
+    const anchor = mentionAnchor.current
+    if (!anchor) return
+    const token = `@${bot.name} `
+    const before = draft.slice(0, anchor.start)
+    const after = draft.slice(anchor.end)
+    const nextDraft = `${before}${token}${after}`
+    const cursor = before.length + token.length
+    setDraft(nextDraft)
+    setTargets((current) => current.includes(bot.id) ? current : [...current, bot.id])
+    setShowTargets(false)
+    mentionAnchor.current = null
+    window.requestAnimationFrame(() => {
+      composer.current?.focus()
+      composer.current?.setSelectionRange(cursor, cursor)
+    })
+  }
+
+  function removeMention(bot: Bot) {
+    setTargets((current) => current.filter((target) => target !== bot.id))
+    setDraft((current) => current.split(`@${bot.name}`).join('').replace(/[ \t]{2,}/g, ' ').trimStart())
   }
 
   async function send(event: FormEvent<HTMLFormElement>) {
@@ -139,11 +193,13 @@ export default function ProjectRoomView({ id, bots, sidebarOpen, onToggleSidebar
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#f9f8f6] md:rounded-[13px] md:border md:border-[#deded7]">
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-[#e8e6df] px-3 md:px-4">
-        <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-lg bg-[#e4e8db] text-sm font-semibold text-[#586749]">#</span>
+        {room
+          ? <RoomMembersAvatar room={room} bots={bots} />
+          : <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-full bg-[#dfe5d8] text-[12px] font-semibold text-[#586749]">#</span>}
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-[13px] font-semibold">{room?.name ?? '项目群聊'}</h1>
-          {room && <p className="truncate text-[10px] text-[#686b62]" title={room.workspacePath ?? '群聊专用目录'}>
-            {members.length} 个 Bot{defaultBot ? ` · 默认 ${defaultBot.name}` : ''} · {room.workspacePath ?? '群聊专用目录'}
+          {room && <p className="truncate text-[10px] text-[#686b62]" title={room.workspacePath ?? '各 Bot 私有工作区'}>
+            {members.length} 个 Bot{defaultBot ? ` · 默认 ${defaultBot.name}` : ''} · {room.workspacePath ?? '各 Bot 私有工作区'}
           </p>}
         </div>
         {room && <button type="button" onClick={() => onEdit(room)} className="shrink-0 rounded-lg border border-[#dfded7] px-2.5 py-1 text-[12px] hover:bg-[#eeede7]">群设置</button>}
@@ -196,35 +252,80 @@ export default function ProjectRoomView({ id, bots, sidebarOpen, onToggleSidebar
         </div>
       </div>
 
-      <form onSubmit={(event) => void send(event)} className="mx-auto w-full max-w-[720px] shrink-0 px-3 pb-3 pt-2 md:px-5">
+      <form onSubmit={(event) => void send(event)} className="relative mx-auto w-full max-w-[720px] shrink-0 px-3 pb-3 pt-2 md:px-5">
         {error && <p role="alert" className="mb-2 rounded-lg bg-[#fff1ec] px-3 py-2 text-[12px] text-[#8d3e35]">{error}</p>}
+        {showTargets && (
+          <div
+            role="listbox"
+            aria-label="选择要 @ 的 Bot"
+            aria-multiselectable="true"
+            className="absolute bottom-[calc(100%+8px)] left-3 z-30 w-[min(278px,calc(100vw-2rem))] rounded-xl border border-[#e2e1dc] bg-white p-2 text-[#292b25] shadow-[0_14px_38px_#24251c2b] md:left-5"
+          >
+            <div className="flex items-center justify-between px-1.5 pb-1.5 pt-0.5">
+              <p className="text-[11px] font-medium text-[#777872]">Bot 与任务</p>
+              {!!selected.length && <span className="text-[10px] text-[#969791]">已选 {selected.length}</span>}
+            </div>
+            <div className="space-y-0.5">
+              {members.map((bot) => {
+                const isSelected = selected.includes(bot.id)
+                return (
+                  <button
+                    type="button"
+                    role="option"
+                    key={bot.id}
+                    aria-selected={isSelected}
+                    disabled={sending}
+                    onClick={() => addMention(bot)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors disabled:opacity-50 ${
+                      isSelected ? 'bg-[#f0f0ee]' : 'hover:bg-[#f5f5f2]'
+                    }`}
+                  >
+                    <MentionAvatar bot={bot} />
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{bot.name}</span>
+                    {isSelected && (
+                      <svg viewBox="0 0 16 16" className="size-3.5 shrink-0 text-[#586749]" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                        <path d="m3.2 8.2 3 3 6.6-6.4" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
         <div className="rounded-xl border border-[#deded5] bg-[#fffefa]">
-          <textarea aria-label="群聊消息" rows={2} maxLength={7000} value={draft} readOnly={sending}
-            onChange={(event) => setDraft(event.target.value)} placeholder={room ? '发送群消息，或用 @ 点名 Bot' : '正在加载群聊'}
+          <textarea ref={composer} aria-label="群聊消息" rows={2} maxLength={7000} value={draft} readOnly={sending}
+            onChange={(event) => updateDraft(event.target.value, event.target.selectionStart ?? event.target.value.length)}
+            placeholder={room ? '发送群消息，输入 @ 点名 Bot' : '正在加载群聊'}
             onKeyDown={(event) => {
+              if (event.key === 'Escape' && showTargets) {
+                event.preventDefault()
+                setShowTargets(false)
+                mentionAnchor.current = null
+                return
+              }
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault()
                 event.currentTarget.form?.requestSubmit()
               }
             }}
             className="block w-full resize-none bg-transparent px-3 pt-2.5 text-[13px] outline-none" />
-          {showTargets && (
-            <div className="flex flex-wrap gap-1.5 px-3 py-1.5" role="group" aria-label="选择应答成员">
-              {members.map((bot) => (
-                <button type="button" key={bot.id} aria-pressed={selected.includes(bot.id)} disabled={sending}
-                  onClick={() => setTargets(selected.includes(bot.id) ? selected.filter((target) => target !== bot.id) : [...selected, bot.id])}
-                  className="max-w-full truncate rounded-md border border-[#deded7] px-2 py-1 text-[11px] aria-pressed:border-[#9ca88d] aria-pressed:bg-[#e6ecdb]">
-                  @{bot.name}
-                </button>
-              ))}
+          {!!selected.length && (
+            <div className="flex flex-wrap gap-1.5 px-3 pb-1" aria-label="已点名成员">
+              {selected.flatMap((target) => {
+                const bot = members.find((member) => member.id === target)
+                return bot ? [
+                  <span key={bot.id} className="inline-flex min-w-0 items-center gap-1.5 rounded-md bg-[#f0f1ed] py-0.5 pr-2 pl-0.5 text-[11px] text-[#4f514a]">
+                    <MentionAvatar bot={bot} small />
+                    <span className="truncate">@{bot.name}</span>
+                    <button type="button" aria-label={`移除 @${bot.name}`} onClick={() => removeMention(bot)}
+                      className="grid size-4 shrink-0 place-items-center rounded text-[#7c7e76] hover:bg-[#e1e3dc] hover:text-[#3e403a]">×</button>
+                  </span>,
+                ] : []
+              })}
             </div>
           )}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2">
-            <button type="button" aria-expanded={showTargets} onClick={() => setShowTargets(!showTargets)} disabled={!members.length}
-              className="rounded-md px-1.5 py-1 text-[12px] font-medium text-[#526344] hover:bg-[#eef0e8] disabled:opacity-50">@ 点名</button>
-            {!!selected.length && <span className="min-w-0 flex-1 truncate text-[11px] text-[#686b62]">
-              {selected.map((target) => members.find((member) => member.id === target)?.name).join(' → ')}
-            </span>}
             <button type="submit" disabled={!room || !members.length || !draft.trim() || sending}
               className="ml-auto shrink-0 rounded-lg bg-[#46552c] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-45">
               {sending ? '发送中…' : '发送'}

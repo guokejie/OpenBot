@@ -134,7 +134,62 @@ class RoomServiceTest {
         fixture.service.tick();
         assertThat(fixture.runner.request.bot().getId()).isEqualTo("backend");
         assertThat(fixture.runner.request.prompt()).contains("后续任务");
-        assertThat(fixture.runner.request.workspace()).isEqualTo(temp.resolve("workspaces/rooms/" + room.getId()));
+        assertThat(fixture.runner.request.workspace()).isEqualTo(temp.resolve("workspaces/backend"));
+    }
+
+    @Test
+    void runsEveryRoomMemberInItsOwnPrivateWorkspaceWithoutASharedDirectory() {
+        Fixture fixture = new Fixture(temp);
+        ProjectRoom room = fixture.service.save(null, "私有目录", List.of("frontend", "backend"), "frontend", null);
+        fixture.service.send(room.getId(), "private-workspaces", "依次处理", List.of("frontend", "backend"));
+
+        fixture.service.tick();
+        assertThat(fixture.runner.request.bot().getId()).isEqualTo("frontend");
+        assertThat(fixture.runner.request.workspace()).isEqualTo(temp.resolve("workspaces/frontend"));
+
+        fixture.runner.observer.assistantCompleted("前端完成。");
+        fixture.runner.observer.completed();
+        fixture.service.tick();
+        assertThat(fixture.runner.request.bot().getId()).isEqualTo("backend");
+        assertThat(fixture.runner.request.workspace()).isEqualTo(temp.resolve("workspaces/backend"));
+    }
+
+    @Test
+    void refusesToDeleteARoomWhileItsTaskIsActive() {
+        Fixture fixture = new Fixture(temp);
+        ProjectRoom room = fixture.service.save(null, "仍在运行", List.of("frontend"), "frontend", null);
+        fixture.service.send(room.getId(), "delete-running", "继续处理", List.of("frontend"));
+
+        assertThatThrownBy(() -> fixture.service.delete(room.getId()))
+                .isInstanceOf(ChatException.class)
+                .hasMessageContaining("停止任务后再删除群聊");
+        assertThat(fixture.service.view(room.getId(), null).getRequests()).hasSize(1);
+    }
+
+    @Test
+    void deletesRoomHistoryAndMemberConversationsWithoutDeletingBots() {
+        Fixture fixture = new Fixture(temp);
+        ProjectRoom room = fixture.service.save(null, "待删除", List.of("frontend", "backend"), "frontend", null);
+        fixture.service.send(room.getId(), "delete-room", "完成后删除", List.of("frontend", "backend"));
+        fixture.service.tick();
+        String frontendThread = fixture.steps(room).getFirst().getThreadId();
+        fixture.runner.observer.assistantCompleted("前端完成。");
+        fixture.runner.observer.completed();
+        fixture.service.tick();
+        String backendThread = fixture.steps(room).get(1).getThreadId();
+        fixture.runner.observer.assistantCompleted("后端完成。");
+        fixture.runner.observer.completed();
+        fixture.service.tick();
+
+        fixture.service.delete(room.getId());
+
+        assertThatThrownBy(() -> fixture.service.view(room.getId(), null))
+                .isInstanceOf(ChatException.class)
+                .hasMessageContaining("群聊");
+        assertThatThrownBy(() -> fixture.chats.thread(frontendThread)).isInstanceOf(ChatException.class);
+        assertThatThrownBy(() -> fixture.chats.thread(backendThread)).isInstanceOf(ChatException.class);
+        assertThat(fixture.bots.get("frontend").getName()).isEqualTo("前端工程师");
+        assertThat(fixture.bots.get("backend").getName()).isEqualTo("后端 Agent");
     }
 
     @Test
@@ -187,7 +242,7 @@ class RoomServiceTest {
                     skills, mock(BotMemoryTool.class), new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
                     new BotDelegationTool(bots, "8080"), new DelegationRepository(file, json),
                     mock(MemoryCaptureService.class), workspaces);
-            service = new RoomService(new RoomRepository(file), bots, turnService, json, workspaces);
+            service = new RoomService(new RoomRepository(file), bots, turnService, json);
         }
 
         private List<Step> steps(ProjectRoom room) {
