@@ -24,7 +24,9 @@ final class TurnRecovery {
         for (AgentEventRecord event : events) {
             Map<String, Object> data = event.getData();
             String itemId = event.getTurnId() + ":" + data.get("itemId");
-            if ("tool.started".equals(event.getType()) && data.get("input") instanceof Map<?, ?> input) {
+            if ("delegation.started".equals(event.getType())) {
+                possible.put("delegation:" + event.getId(), "向 " + data.get("botName") + " 委派任务");
+            } else if ("tool.started".equals(event.getType()) && data.get("input") instanceof Map<?, ?> input) {
                 if (input.containsKey("command") || input.containsKey("cwd")) {
                     possible.put(itemId, "终端命令，需检查是否产生外部改动");
                 } else if ("openbot_connected_apps".equals(input.get("server"))) {

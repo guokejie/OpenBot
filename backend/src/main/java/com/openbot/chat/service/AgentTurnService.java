@@ -25,11 +25,18 @@ import com.openbot.chat.domain.AgentEventRecord;
 import com.openbot.chat.domain.AgentQuestion;
 import com.openbot.chat.domain.AgentTurnRecord;
 import com.openbot.chat.domain.ChatException;
+import com.openbot.chat.domain.ChatAttachment;
 import com.openbot.chat.domain.ChatFile;
 import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.domain.ChatThreadRecord;
 import com.openbot.chat.repository.AgentTurnRepository;
+import com.openbot.chat.repository.AgentTurnRepository.TurnClaim;
+import com.openbot.chat.repository.RoomRepository;
 import com.openbot.chat.repository.ChatRepository;
+import com.openbot.chat.repository.DelegationRepository;
+import com.openbot.chat.repository.DelegationRepository.Assignment;
+import com.openbot.chat.repository.DelegationRepository.TrackedTurn;
+import com.openbot.chat.service.BotDelegationTool.Brief;
 import com.openbot.chat.runtime.AgentTurnRunner;
 import com.openbot.chat.runtime.McpServerMount;
 import com.openbot.chat.vo.TurnDiagnosticsVo;
@@ -60,6 +67,8 @@ public class AgentTurnService {
     private final BotMemoryTool memoryTool;
     private final BotSkillTool skillTool;
     private final ScheduledTaskTool scheduleTool;
+    private final BotDelegationTool delegationTool;
+    private final DelegationRepository delegations;
     private final MemoryCaptureService memoryCapture;
     private final String workspaceRoot;
     private final Map<String, AgentTurnRunner.AgentTurnHandle> running = new ConcurrentHashMap<>();
@@ -78,6 +87,8 @@ public class AgentTurnService {
             BotMemoryTool memoryTool,
             BotSkillTool skillTool,
             ScheduledTaskTool scheduleTool,
+            BotDelegationTool delegationTool,
+            DelegationRepository delegations,
             MemoryCaptureService memoryCapture,
             @Value("${openbot.workspace-root:${user.home}/.openbot/workspaces}") String workspaceRoot
     ) {
@@ -93,6 +104,8 @@ public class AgentTurnService {
         this.memoryTool = memoryTool;
         this.skillTool = skillTool;
         this.scheduleTool = scheduleTool;
+        this.delegationTool = delegationTool;
+        this.delegations = delegations;
         this.memoryCapture = memoryCapture;
         this.workspaceRoot = workspaceRoot;
     }
@@ -102,11 +115,11 @@ public class AgentTurnService {
     }
 
     public AgentTurnRecord start(String botId, String threadId, String rawText, List<MultipartFile> uploads) {
-        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), null, false);
+        return startInternal(botId, threadId, rawText, TurnFiles.uploads(uploads), null, false, null, null, null);
     }
 
     public AgentTurnRecord startAutomation(String botId, String threadId, String rawText) {
-        return startInternal(botId, threadId, rawText, List.of(), null, true);
+        return startInternal(botId, threadId, rawText, List.of(), null, true, null, null, null);
     }
 
     private AgentTurnRecord startInternal(
@@ -115,7 +128,10 @@ public class AgentTurnService {
             String rawText,
             List<ChatFile> files,
             AgentTurnRecord previous,
-            boolean unattended
+            boolean unattended,
+            String delegationSourceTurnId,
+            TrackedTurn tracking,
+            String roomStepId
     ) {
         String text = rawText == null ? "" : rawText.trim();
         if (text.isEmpty() && (files == null || files.isEmpty())) {
@@ -127,23 +143,43 @@ public class AgentTurnService {
         }
 
         BotRecord bot = bots.get(botId);
-        ensureCodexReady(bot);
         ChatThreadRecord thread = requireThread(botId, threadId);
+        String modelId = thread.getModelId();
+        if (modelId == null) {
+            ensureCodexReady(bot);
+            modelId = bot.getAiModel();
+        } else {
+            ensureCodexModelReady(modelId);
+        }
         Path workspace = workspace(bot, thread, previous);
+        boolean review = tracking != null && tracking.getJobId() == null;
+        String originalMessageId = review
+                ? turns.find(tracking.getBatchId()).orElseThrow().getUserMessageId()
+                : previous == null ? null : previous.getUserMessageId();
+        TurnClaim claim = null;
+        if (tracking != null) {
+            claim = (connection, id) -> DelegationRepository.claimTurn(connection, tracking, id);
+        } else if (roomStepId != null) {
+            claim = (connection, id) -> RoomRepository.claim(connection, roomStepId, id);
+        }
         AgentTurnRecord turn = turns.create(
                 UUID.randomUUID().toString(),
                 thread.getId(),
-                previous == null ? thread.getNativeSessionId() : null,
+                previous == null || tracking != null ? thread.getNativeSessionId() : null,
                 System.currentTimeMillis(),
                 text,
                 files,
                 previous == null ? null : previous.getId(),
-                previous == null,
-                previous == null ? null : previous.getUserMessageId(),
+                previous == null && !review,
+                originalMessageId,
                 workspace.toString(),
-                unattended
+                unattended,
+                delegationSourceTurnId,
+                claim
         );
-        maybeTitleThread(bot, thread, text.isEmpty() ? files.getFirst().getName() : text);
+        if (roomStepId == null) {
+            maybeTitleThread(bot, thread, text.isEmpty() ? files.getFirst().getName() : text);
+        }
         publish(turn, "turn.started", data());
 
         TurnFiles turnFiles;
@@ -159,6 +195,7 @@ public class AgentTurnService {
         McpServerMount memoryMount;
         McpServerMount skillsMount;
         McpServerMount schedulesMount;
+        McpServerMount delegationMount;
         BotMemory notes;
         try {
             notes = memory.forTurn(bot.getId());
@@ -166,6 +203,10 @@ public class AgentTurnService {
             memoryMount = notes.isEnabled() ? memoryTool.open(bot.getId(), () -> isRunning(turn.getId())) : null;
             skillsMount = skillTool.open(bot.getId(), () -> isRunning(turn.getId()));
             schedulesMount = scheduleTool.open(bot.getId(), () -> isRunning(turn.getId()));
+            delegationMount = bot.isCoordinator() && !unattended && delegationSourceTurnId == null && roomStepId == null
+                    ? delegationTool.open(bot.getId(), () -> isRunning(turn.getId()),
+                            jobs -> enqueueDelegation(turn, bot, jobs))
+                    : null;
         } catch (RuntimeException exception) {
             turnFiles.removeEmptyOutput();
             failTurn(turn, messageOf(exception));
@@ -173,27 +214,89 @@ public class AgentTurnService {
         }
 
         TurnObserver observer = new TurnObserver(
-                turn, thread, connectedAppsMount, memoryMount, skillsMount, schedulesMount, turnFiles
+                turn, thread, bot, modelId, review, roomStepId != null, aiProviders.codexBillingKind(), connectedAppsMount, memoryMount, skillsMount, schedulesMount, delegationMount, turnFiles
         );
         observers.put(turn.getId(), observer);
         try {
+            if (!isRunning(turn.getId())) {
+                observer.closeResources();
+                return turns.find(turn.getId()).orElse(turn);
+            }
             String prompt = previous == null ? turnFiles.prompt() : continuationPrompt(previous, turnFiles.prompt());
             AgentTurnRunner.AgentTurnHandle handle = runner.start(
-                    new TurnRequest(bot, turn.getNativeSessionId(), workspace, prompt,
+                    new TurnRequest(bot, modelId, turn.getNativeSessionId(), workspace, prompt,
                             connectedAppsMount, memoryMount,
                             notes.isEnabled() ? BotMemoryStore.forPrompt(notes) : "",
-                            skills.forPrompt(bot.getId()), skillsMount, schedulesMount, unattended,
-                            () -> recoveryHistory(turn)),
+                            skills.forPrompt(bot.getId()), skillsMount, schedulesMount, delegationMount,
+                            unattended,
+                            () -> recoveryHistory(turn, review)),
                     observer
             );
-            if (isRunning(turn.getId())) {
-                running.put(turn.getId(), handle);
+            running.put(turn.getId(), handle);
+            AgentTurnRecord current = turns.find(turn.getId()).orElse(null);
+            if (current == null || !"running".equals(current.getStatus())) {
+                if (running.remove(turn.getId(), handle) && current != null && "cancelled".equals(current.getStatus())) {
+                    handle.cancel();
+                }
             }
         } catch (RuntimeException exception) {
             observer.closeResources();
             failTurn(turn, messageOf(exception));
         }
         return turns.find(turn.getId()).orElse(turn);
+    }
+
+    private List<Map<String, Object>> enqueueDelegation(AgentTurnRecord source, BotRecord coordinator, List<Brief> jobs) {
+        if (turns.toolEventsForRequest(source).stream().anyMatch(event -> "delegation.started".equals(event.getType()))) {
+            throw new ChatException(ChatException.Reason.CONFLICT,
+                    "这个任务已经委派过，请查看原会话中的委派记录");
+        }
+        List<ChatAttachment> available = chats.attachments(source.getThreadId(), source.getUserMessageId());
+        List<Assignment> assignments = jobs.stream().map(job -> {
+            BotRecord target = bots.get(job.getBotId());
+            ensureCodexReady(target);
+            String task = job.getTask().strip();
+            List<String> files = job.getFiles().stream().distinct().map(name -> {
+                List<ChatAttachment> matches = available.stream().filter(file -> file.getName().equals(name)).toList();
+                if (matches.size() != 1) {
+                    throw new ChatException(ChatException.Reason.BAD_REQUEST,
+                            "本轮用户附件中没有唯一匹配的文件：" + name);
+                }
+                return matches.getFirst().getId();
+            }).toList();
+            return new Assignment(target.getId(), target.getName(), "委派 · " + clip(task, 60), task, files);
+        }).toList();
+        List<AgentEventRecord> accepted = delegations.enqueue(source, coordinator.getId(), assignments);
+        accepted.forEach(events::publish);
+        return accepted.stream().map(AgentEventRecord::getData).toList();
+    }
+
+    void startTracked(String botId, String threadId, String text, List<ChatFile> files,
+                      AgentTurnRecord previous, TrackedTurn tracking) {
+        startInternal(botId, threadId, text, files, previous, false, tracking.getBatchId(), tracking, null);
+        if (tracking.getJobId() != null) {
+            turns.find(tracking.getBatchId()).ifPresent(source ->
+                    publish(source, "delegation.running", data("threadId", threadId, "resumed", previous != null)));
+        }
+    }
+
+    void startRoomStep(String botId, String threadId, String text, String stepId) {
+        startInternal(botId, threadId, text, List.of(), null, false, null, null, stepId);
+    }
+
+    void cancelRoomStep(String turnId) {
+        turns.find(turnId).ifPresent(this::cancelTurn);
+    }
+
+    public void cancelDelegation(String botId, String threadId, String turnId) {
+        requireTurn(botId, threadId, turnId);
+        stopDelegations(turnId, threadId);
+    }
+
+    void stopDelegations(String turnId, String threadId) {
+        DelegationRepository.Stop stopped = delegations.cancel(turnId, threadId);
+        stopped.getTurnIds().forEach(id -> turns.find(id).ifPresent(this::cancelTurn));
+        stopped.getEvents().forEach(events::publish);
     }
 
     public AgentTurnRecord retry(String botId, String threadId, String turnId) {
@@ -216,7 +319,8 @@ public class AgentTurnService {
                 .map(attachment -> chats.attachment(threadId, source.getId(), attachment.getId())
                         .orElseThrow(() -> new ChatException(ChatException.Reason.NOT_FOUND, "原任务附件不存在")))
                 .toList();
-        return startInternal(botId, threadId, previous.getPromptText(), files, previous, previous.isUnattended());
+        return startInternal(botId, threadId, previous.getPromptText(), files, previous,
+                previous.isUnattended(), previous.getDelegationSourceTurnId(), null, null);
     }
 
     private ChatMessageRecord retryMessage(AgentTurnRecord previous) {
@@ -241,8 +345,9 @@ public class AgentTurnService {
                 ? Path.of(workspaceRoot).resolve(bot.getId()) : Path.of(path)).toAbsolutePath().normalize();
     }
 
-    private List<Map<String, String>> recoveryHistory(AgentTurnRecord turn) {
-        List<ChatMessageRecord> messages = chats.recentMessagesBefore(turn.getThreadId(), turn.getUserMessageId(), 24);
+    private List<Map<String, String>> recoveryHistory(AgentTurnRecord turn, boolean review) {
+        String beforeMessage = review ? null : turn.getUserMessageId();
+        List<ChatMessageRecord> messages = chats.recentMessagesBefore(turn.getThreadId(), beforeMessage, 24);
         List<Map<String, String>> history = new ArrayList<>();
         int remaining = RECOVERY_HISTORY_MAX;
         for (ChatMessageRecord message : messages) {
@@ -279,6 +384,10 @@ public class AgentTurnService {
             context.append("Recorded file changes: ").append(receipt.getFiles().stream().limit(20)
                     .map(TurnReceiptVo.FileChange::getPath).map(path -> clip(path, 200)).toList()).append("\n");
         }
+        if (turns.toolEventsForRequest(previous).stream().anyMatch(event -> "delegation.started".equals(event.getType()))) {
+            context.append("A teammate was already assigned for this request. Do not dispatch the task again. ")
+                    .append("The teammate's conversation is linked in the original turn.\n");
+        }
         if (!receipt.getExternalActivity().isEmpty()) {
             context.append("Recorded external activity: ").append(receipt.getExternalActivity()).append("\n");
         }
@@ -308,6 +417,16 @@ public class AgentTurnService {
 
     public AgentTurnRecord cancel(String botId, String threadId, String turnId) {
         AgentTurnRecord turn = requireTurn(botId, threadId, turnId);
+        AgentTurnRecord cancelled = cancelTurn(turn);
+        stopDelegations(turnId, threadId);
+        if (turn.getDelegationSourceTurnId() != null) {
+            stopDelegations(turn.getDelegationSourceTurnId(), threadId);
+        }
+        return cancelled;
+    }
+
+    private AgentTurnRecord cancelTurn(AgentTurnRecord turn) {
+        String turnId = turn.getId();
         if (!turns.settle(turn, "cancelled", "已停止这个回合", turn.getAnswerText(), List.of())) {
             return turns.find(turnId).orElse(turn);
         }
@@ -381,6 +500,17 @@ public class AgentTurnService {
         thread.setTitle(title);
     }
 
+    public ChatThreadRecord updateThreadModel(String botId, String threadId, String modelId) {
+        requireThread(botId, threadId);
+        if (modelId != null) {
+            if (modelId.isBlank() || modelId.length() > 100) {
+                throw new ChatException(ChatException.Reason.BAD_REQUEST, "会话模型无效");
+            }
+            ensureCodexModelReady(modelId);
+        }
+        return chats.updateModel(threadId, modelId);
+    }
+
     private void ensureCodexReady(BotRecord bot) {
         if (bot.getAiProviderId() == null || bot.getAiProviderId().isBlank()
                 || bot.getAiModel() == null || bot.getAiModel().isBlank()) {
@@ -389,8 +519,12 @@ public class AgentTurnService {
         if (!"codex".equals(bot.getAiProviderId())) {
             throw new ChatException(ChatException.Reason.NOT_READY, "当前版本仅支持 Codex 对话");
         }
+        ensureCodexModelReady(bot.getAiModel());
+    }
+
+    private void ensureCodexModelReady(String modelId) {
         AiProviderDto provider = aiProviders.describe(false).getProviders().stream()
-                .filter(candidate -> candidate.getId().equals(bot.getAiProviderId()))
+                .filter(candidate -> "codex".equals(candidate.getId()))
                 .findFirst()
                 .orElseThrow(() -> new ChatException(ChatException.Reason.NOT_READY, "Codex 不可用"));
         if (!"ready".equals(provider.getState())) {
@@ -399,9 +533,9 @@ public class AgentTurnService {
         }
         boolean offered = provider.getModels().stream()
                 .map(AiModelDto::getId)
-                .anyMatch(model -> model.equals(bot.getAiModel()));
+                .anyMatch(modelId::equals);
         if (!offered) {
-            throw new ChatException(ChatException.Reason.NOT_READY, "Bot 选择的模型当前不可用");
+            throw new ChatException(ChatException.Reason.NOT_READY, "所选模型当前不可用");
         }
     }
 
@@ -431,10 +565,15 @@ public class AgentTurnService {
     private final class TurnObserver implements AgentTurnRunner.AgentTurnObserver {
 
         private final AgentTurnRecord turn;
+        private final BotRecord bot;
+        private final String modelId;
+        private final String usageOrigin;
+        private final String billingKind;
         private final McpServerMount connectedAppsMount;
         private final McpServerMount memoryMount;
         private final McpServerMount skillsMount;
         private final McpServerMount schedulesMount;
+        private final McpServerMount delegationMount;
         private final TurnFiles files;
         private ChatThreadRecord thread;
         private volatile String finalText;
@@ -444,18 +583,30 @@ public class AgentTurnService {
         private TurnObserver(
                 AgentTurnRecord turn,
                 ChatThreadRecord thread,
+                BotRecord bot,
+                String modelId,
+                boolean review,
+                boolean roomTurn,
+                String billingKind,
                 McpServerMount connectedAppsMount,
                 McpServerMount memoryMount,
                 McpServerMount skillsMount,
                 McpServerMount schedulesMount,
+                McpServerMount delegationMount,
                 TurnFiles files
         ) {
             this.turn = turn;
             this.thread = thread;
+            this.bot = bot;
+            this.modelId = modelId;
+            this.billingKind = billingKind;
+            this.usageOrigin = roomTurn ? "room" : turn.isUnattended() ? "automation" : review ? "review"
+                    : turn.getDelegationSourceTurnId() != null ? "delegated" : "manual";
             this.connectedAppsMount = connectedAppsMount;
             this.memoryMount = memoryMount;
             this.skillsMount = skillsMount;
             this.schedulesMount = schedulesMount;
+            this.delegationMount = delegationMount;
             this.files = files;
         }
 
@@ -465,7 +616,8 @@ public class AgentTurnService {
                 return;
             }
             turns.updateSession(turn.getId(), nativeSessionId);
-            if (turn.getRetryOf() == null && !nativeSessionId.equals(thread.getNativeSessionId())) {
+            if ((turn.getRetryOf() == null || turn.getDelegationSourceTurnId() != null)
+                    && !nativeSessionId.equals(thread.getNativeSessionId())) {
                 thread.setNativeSessionId(nativeSessionId);
                 thread = chats.updateSession(thread.getId(), nativeSessionId);
             }
@@ -526,7 +678,16 @@ public class AgentTurnService {
         @Override
         public void usageUpdated(Map<String, Object> usage) {
             if (isRunning(turn.getId())) {
-                publish(turn, "turn.usage", usage);
+                Map<String, Object> snapshot = new LinkedHashMap<>(usage);
+                snapshot.put("botId", bot.getId());
+                snapshot.put("botName", bot.getName());
+                snapshot.put("modelId", modelId);
+                snapshot.put("providerId", "codex");
+                snapshot.put("origin", usageOrigin);
+                if (billingKind != null) {
+                    snapshot.putIfAbsent("billingKind", billingKind);
+                }
+                publish(turn, "turn.usage", snapshot);
             }
         }
 
@@ -591,14 +752,12 @@ public class AgentTurnService {
                 String text = answer == null ? "" : answer;
                 if (turns.settle(turn, "completed", null, text, delivered)) {
                     running.remove(turn.getId());
-                    memoryCapture.noteTurn(
-                            thread.getBotId(),
-                            thread.getId(),
-                            thread.getTitle(),
-                            turn.getPromptText(),
-                            text,
-                            turn.getId()
-                    );
+                    if (turn.getDelegationSourceTurnId() == null && !"room".equals(usageOrigin)) {
+                        memoryCapture.noteTurn(
+                                thread.getBotId(), thread.getId(), thread.getTitle(), turn.getPromptText(), text,
+                                turn.getId()
+                        );
+                    }
                     publish(turn, "turn.completed", data(
                             "files",
                             delivered.stream()
@@ -637,6 +796,7 @@ public class AgentTurnService {
                 memoryTool.close(memoryMount);
                 skillTool.close(skillsMount);
                 scheduleTool.close(schedulesMount);
+                delegationTool.close(delegationMount);
                 connectedApps.close(connectedAppsMount);
                 files.removeEmptyOutput();
             }
@@ -677,6 +837,7 @@ public class AgentTurnService {
     private static final class TurnRequest implements AgentTurnRunner.AgentTurnRequest {
 
         private final BotRecord bot;
+        private final String modelId;
         private final String nativeSessionId;
         private final Path workspace;
         private final String prompt;
@@ -684,6 +845,7 @@ public class AgentTurnService {
         private final McpServerMount memoryMount;
         private final McpServerMount skillsMount;
         private final McpServerMount schedulesMount;
+        private final McpServerMount delegationMount;
         private final String memoryText;
         private final String skillsText;
         private final boolean unattended;
@@ -691,6 +853,7 @@ public class AgentTurnService {
 
         private TurnRequest(
                 BotRecord bot,
+                String modelId,
                 String nativeSessionId,
                 Path workspace,
                 String prompt,
@@ -700,10 +863,12 @@ public class AgentTurnService {
                 String skillsText,
                 McpServerMount skillsMount,
                 McpServerMount schedulesMount,
+                McpServerMount delegationMount,
                 boolean unattended,
                 Supplier<List<Map<String, String>>> recoveryHistory
         ) {
             this.bot = bot;
+            this.modelId = modelId;
             this.nativeSessionId = nativeSessionId;
             this.workspace = workspace;
             this.prompt = prompt;
@@ -713,6 +878,7 @@ public class AgentTurnService {
             this.skillsText = skillsText;
             this.skillsMount = skillsMount;
             this.schedulesMount = schedulesMount;
+            this.delegationMount = delegationMount;
             this.unattended = unattended;
             this.recoveryHistory = recoveryHistory;
         }
@@ -720,6 +886,11 @@ public class AgentTurnService {
         @Override
         public BotRecord bot() {
             return bot;
+        }
+
+        @Override
+        public String modelId() {
+            return modelId;
         }
 
         @Override
@@ -755,6 +926,11 @@ public class AgentTurnService {
         @Override
         public McpServerMount schedulesTool() {
             return schedulesMount;
+        }
+
+        @Override
+        public McpServerMount delegationTool() {
+            return delegationMount;
         }
 
         @Override

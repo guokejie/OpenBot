@@ -2,15 +2,21 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
 import ConnectorDialog from './ConnectorDialog'
 import BotAvatar from './BotAvatar'
+import BotSettingsPanel from './BotSettingsPanel'
 import AutomationInbox from './AutomationInbox'
 import BotModelPicker from './BotModelPicker'
 import CreateBotDialog from './CreateBotDialog'
+import CreateChatMenu from './CreateChatMenu'
 import ConversationDialog from './ConversationDialog'
 import ConversationSwitcher from './ConversationSwitcher'
 import DeleteBotDialog from './DeleteBotDialog'
 import DeleteConversationDialog from './DeleteConversationDialog'
 import EditBotDialog from './EditBotDialog'
 import MarkdownMessage from './MarkdownMessage'
+import ProjectRoomView from './ProjectRoomView'
+import RoomSettingsDialog from './RoomSettingsDialog'
+import { roomUrl, type ProjectRoom, type RoomSettings } from './projectRooms'
+import { apiRequest, errorMessage } from './apiRequest'
 import QuestionCard, { readQuestions } from './QuestionCard'
 import SearchDialog, { type SearchHit } from './SearchDialog'
 import SettingsDialog from './SettingsDialog'
@@ -106,14 +112,18 @@ export default function App() {
     updateBot,
     replaceBot,
     createBot,
+    setCoordinator,
     deleteBot,
   } = useBots()
+  const roomListGeneration = useRef(0)
+  const [activeRoomId, setActiveRoomId] = useState(() => sessionStorage.getItem('openbot.activeRoom') ?? '')
+  const [roomEditor, setRoomEditor] = useState<ProjectRoom | 'new' | null>(null)
   const [activeBotId, setActiveBotId] = useState(() => sessionStorage.getItem('openbot.activeBot') ?? '')
   const [botSearchOpen, setBotSearchOpen] = useState(false)
   const [botQuery, setBotQuery] = useState('')
   const [createBotOpen, setCreateBotOpen] = useState(false)
   const [botMenuId, setBotMenuId] = useState<string | null>(null)
-  const [editBot, setEditBot] = useState<Bot | null>(null)
+  const [editBotId, setEditBotId] = useState<string | null>(null)
   const [editBotTab, setEditBotTab] = useState<'general' | 'advanced'>('general')
   const [deleteTarget, setDeleteTarget] = useState<Bot | null>(null)
   const [conversationDialog, setConversationDialog] = useState<'new' | ConversationSummary | null>(null)
@@ -126,7 +136,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.matchMedia('(min-width: 768px)').matches)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'bot' | 'ai'>('overview')
+  const [settingsStartPage, setSettingsStartPage] = useState<'overview' | 'ai'>('overview')
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [inboxOpen, setInboxOpen] = useState(false)
@@ -142,12 +152,44 @@ export default function App() {
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
   const accountMenuRef = useRef<HTMLDivElement>(null)
   const botSearchRef = useRef<HTMLInputElement>(null)
+  const editBot = bots.find((bot) => bot.id === editBotId)
   const activeBot = bots.find((bot) => bot.id === activeBotId) ?? bots[0] ?? null
   const chat = useChatThread(activeBot?.id)
   const composerScope = `${activeBot?.id ?? ''}/${chat.activeThreadId ?? ''}`
   const composerScopeRef = useRef(composerScope)
   composerScopeRef.current = composerScope
-  const composerDisabled = chat.sending || !chat.activeThreadId || !activeBot?.aiProviderId || !activeBot.aiModel
+  const canSendWithModel = Boolean(chat.thread?.modelId || (activeBot?.aiProviderId === 'codex' && activeBot.aiModel))
+  const composerDisabled = chat.sending || !chat.activeThreadId || !canSendWithModel
+
+  useEffect(() => {
+    const request = new AbortController()
+    const generation = roomListGeneration.current
+    void apiRequest<ProjectRoom[]>('/api/rooms', 'GET', request.signal).then((result) => {
+      if (request.signal.aborted || roomListGeneration.current !== generation) return
+      setActiveRoomId((current) => result.some((room) => room.id === current) ? current : '')
+    }).catch((cause) => {
+      if (!request.signal.aborted) setActiveRoomId('')
+    })
+    return () => request.abort()
+  }, [health])
+
+  useEffect(() => {
+    sessionStorage.setItem('openbot.activeRoom', activeRoomId)
+  }, [activeRoomId])
+
+  function selectRoom(id: string) {
+    setActiveRoomId(id)
+    if (!window.matchMedia('(min-width: 768px)').matches) setSidebarOpen(false)
+  }
+
+  async function saveRoom(input: RoomSettings) {
+    if (!roomEditor) return
+    const path = roomEditor === 'new' ? '/api/rooms' : roomUrl(roomEditor.id)
+    const saved = await apiRequest<ProjectRoom>(path, roomEditor === 'new' ? 'POST' : 'PUT', undefined, JSON.stringify(input))
+    roomListGeneration.current++
+    setRoomEditor(null)
+    selectRoom(saved.id)
+  }
 
   useEffect(() => {
     setDraft('')
@@ -198,7 +240,7 @@ export default function App() {
     if (!pendingEditBotId || activeBot?.id !== pendingEditBotId) return
     setPendingEditBotId(null)
     setEditBotTab('advanced')
-    setEditBot(activeBot)
+    setEditBotId(activeBot.id)
   }, [activeBot, pendingEditBotId])
 
   useEffect(() => {
@@ -264,7 +306,7 @@ export default function App() {
     void connectors.refresh()
   }
 
-  function openSettings(page: 'overview' | 'bot' | 'ai' = 'overview') {
+  function openSettings(page: 'overview' | 'ai' = 'overview') {
     setSettingsStartPage(page)
     setSettingsOpen(true)
   }
@@ -286,6 +328,7 @@ export default function App() {
   }
 
   function openConversation(botId: string, threadId: string) {
+    setActiveRoomId('')
     sessionStorage.setItem(`openbot.thread.${botId}`, threadId)
     if (activeBot?.id === botId) {
       setPendingConversation(null)
@@ -298,6 +341,7 @@ export default function App() {
   }
 
   function selectBot(id: string) {
+    setActiveRoomId('')
     if (id !== activeBotId) {
       setActiveBotId(id)
       setDraft('')
@@ -351,7 +395,7 @@ export default function App() {
 
     return (
       <li key={message.id} className={`flex items-start gap-2.5 ${isUser ? 'justify-end' : ''}`}>
-        {!isUser && <BotAvatar bot={activeBot} className="size-6 text-[13px]" />}
+        {!isUser && <BotAvatar bot={activeBot} crowned={activeBot.coordinator} className="size-6 text-[13px]" />}
         <div className={`min-w-0 ${isUser ? 'max-w-[80%]' : 'max-w-[calc(100%-2.2rem)] md:pr-9'}`}>
           {!isUser && <p className="mb-1 text-[11px] text-[#605f58]">{activeBot.name}</p>}
           {message.kind === 'automation_result' ? (
@@ -408,6 +452,66 @@ export default function App() {
   }
 
   function renderEvent(event: AgentEvent, resolved?: AgentEvent): ReactNode {
+    if (event.type === 'delegation.started') {
+      const threadId = eventString(event, 'threadId')
+      const botId = eventString(event, 'botId')
+      const finished = chat.events.find((candidate) =>
+        candidate.type === 'delegation.finished'
+        && candidate.turnId === event.turnId
+        && candidate.data.threadId === threadId,
+      )
+      const running = chat.events.filter((candidate) =>
+        candidate.type === 'delegation.running'
+        && candidate.turnId === event.turnId
+        && candidate.data.threadId === threadId,
+      ).at(-1)
+      const review = chat.events.find((candidate) =>
+        candidate.type === 'delegation.review_finished' && candidate.turnId === event.turnId,
+      )
+      const isBackground = Boolean(eventString(event, 'task'))
+      const first = chat.events.find((candidate) =>
+        candidate.type === 'delegation.started' && candidate.turnId === event.turnId,
+      )?.id === event.id
+      const status = finished?.data.status
+      const labels: Record<string, string> = { completed: '已返回结果', failed: '执行失败', cancelled: '已停止' }
+      const pending = isBackground || event.turnId === chat.activeTurn?.id
+      const phase = running?.data.resumed === true ? '重启后继续'
+        : running ? '执行中'
+          : isBackground ? '已排队' : '等待子 Bot 返回'
+      const label = typeof status === 'string' ? labels[status] : pending ? phase : '已中断'
+      const error = finished ? eventString(finished, 'error') : ''
+      const answer = finished ? eventString(finished, 'answer') : ''
+      return (
+        <li className="rounded-lg border border-[#deded9] bg-[#EFEFEC] px-3 py-2 text-[12px] text-[#3f423a]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">已委派给 {eventString(event, 'botName')} · {label}</span>
+            <div className="flex gap-3">
+              {botId && threadId && (
+                <button type="button" onClick={() => openConversation(botId, threadId)} className="text-[#465f3b] underline underline-offset-2">
+                  查看子会话
+                </button>
+              )}
+              {first && isBackground && !review && (
+                <button type="button" onClick={() => void chat.cancelDelegation(event.turnId)} className="text-[#8d3e35] underline underline-offset-2">
+                  停止委派
+                </button>
+              )}
+            </div>
+          </div>
+          {answer && (
+            <details className="mt-2">
+              <summary className="cursor-pointer">查看返回内容</summary>
+              <p className="mt-1 whitespace-pre-wrap break-words">{answer}</p>
+            </details>
+          )}
+          {first && review?.data.status === 'failed' && (
+            <p className="mt-1 break-words text-[#8d3e35]">自动汇总失败 · {eventString(review, 'error')}</p>
+          )}
+          {error && <p className="mt-1 break-words text-[#8d3e35]">{error}</p>}
+        </li>
+      )
+    }
+
     if (event.type === 'tool.started') {
       const completed = chat.events.find((candidate) =>
         candidate.type === 'tool.completed'
@@ -516,7 +620,7 @@ export default function App() {
   const receiptsByTurn = new Map((chat.thread?.receipts ?? []).map((receipt) => [receipt.id, receipt]))
   const terminalEventTimes = new Map<string, number>()
   for (const event of chat.events) {
-    if (event.type === 'tool.started' || event.type === 'turn.context_rebuilt') {
+    if (event.type === 'tool.started' || event.type === 'turn.context_rebuilt' || event.type === 'delegation.started') {
       timeline.push({
         key: `event-${event.id}`,
         createdAt: event.createdAt,
@@ -636,17 +740,7 @@ export default function App() {
                       <path d="m12.4 12.4 3.7 3.7" strokeLinecap="round" />
                     </svg>
                   </button>
-                  <button
-                    type="button"
-                    aria-label="新建 Bot"
-                    title="新建 Bot"
-                    onClick={() => setCreateBotOpen(true)}
-                    className="grid size-6 place-items-center rounded-md text-[#666960] hover:bg-[#e5e5e1] hover:text-[#31342d]"
-                  >
-                    <svg viewBox="0 0 20 20" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-                      <path d="M10 4v12M4 10h12" strokeLinecap="round" />
-                    </svg>
-                  </button>
+                  <CreateChatMenu onCreateBot={() => setCreateBotOpen(true)} onCreateRoom={() => setRoomEditor('new')} />
                 </div>
               </div>
               {botSearchOpen && (
@@ -682,14 +776,14 @@ export default function App() {
                   <li key={bot.id} data-bot-actions className="relative">
                     <button
                       type="button"
-                      aria-current={bot.id === activeBotId ? 'true' : undefined}
+                      aria-current={!activeRoomId && bot.id === activeBotId ? 'true' : undefined}
                       onClick={() => selectBot(bot.id)}
                       className="flex w-full items-center gap-2 rounded-[11px] px-2 py-2.5 pr-12 text-left transition-colors hover:bg-[#e8e8e4] aria-[current=true]:bg-[#e4e4e0]"
                     >
-                      <BotAvatar bot={bot} className="size-8 text-base" />
+                      <BotAvatar bot={bot} crowned={bot.coordinator} className="size-8 text-base" />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[12px] font-semibold">{bot.name}</span>
-                        <span className="mt-0.5 block truncate text-[11px] text-[#64665e]">{botAiLabel(bot)}</span>
+                        <span className="mt-0.5 block truncate text-[11px] text-[#64665e]">{bot.coordinator ? '主 Bot · ' : ''}{botAiLabel(bot)}</span>
                       </span>
                     </button>
                     <div className="absolute top-1.5 right-1 flex items-center gap-0.5 rounded-md bg-[#e1e2da]/90 px-0.5 aria-[current=true]:bg-transparent">
@@ -755,8 +849,27 @@ export default function App() {
                           role="menuitem"
                           onClick={() => {
                             setBotMenuId(null)
+                            setBotActionError(null)
+                            void setCoordinator(bot.id, !bot.coordinator)
+                              .catch((cause) => setBotActionError(cause instanceof Error ? cause.message : String(cause)))
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-[#efefe9]"
+                        >
+                          <svg viewBox="0 0 20 20" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                            <path d="M10 8v3m-5 3v-3h10v3" />
+                            <rect x="7" y="3" width="6" height="5" rx="1" />
+                            <rect x="3" y="14" width="4" height="3" rx="1" />
+                            <rect x="13" y="14" width="4" height="3" rx="1" />
+                          </svg>
+                          {bot.coordinator ? '取消主 Bot' : '设为主 Bot'}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setBotMenuId(null)
                             setEditBotTab('general')
-                            setEditBot(bot)
+                            setEditBotId(bot.id)
                           }}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] hover:bg-[#efefe9]"
                         >
@@ -879,12 +992,19 @@ export default function App() {
         </>
       )}
 
+      {activeRoomId ? (
+        <ProjectRoomView key={activeRoomId} id={activeRoomId} bots={bots} sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((open) => !open)} onEdit={setRoomEditor} />
+      ) : (
       <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#f9f8f6] md:rounded-[13px] md:border md:border-[#deded7]">
         <header className="flex h-11 shrink-0 items-center gap-2 px-3 md:h-12">
           {activeBot && (
             <>
-              <BotAvatar bot={activeBot} className="size-6 text-[13px]" />
-              <h1 className="truncate text-[13px] font-semibold">{activeBot.name}</h1>
+              <BotAvatar bot={activeBot} crowned={activeBot.coordinator} className="size-6 text-[13px]" />
+              <h1 className="truncate text-[13px] font-semibold">
+                {activeBot.name}
+                {activeBot.coordinator && <span className="sr-only">（主 Bot）</span>}
+              </h1>
               <ConversationSwitcher
                 conversations={chat.conversations}
                 activeId={chat.activeThreadId}
@@ -894,7 +1014,16 @@ export default function App() {
                 onUpdate={chat.update}
                 onDelete={setDeleteConversation}
               />
-              <BotModelPicker bot={activeBot} onBotUpdated={replaceBot} onOpenAiSettings={() => openSettings('ai')} />
+              <BotModelPicker
+                key={composerScope}
+                bot={activeBot}
+                thread={chat.thread ? { modelId: chat.thread.modelId, running: chat.sending } : null}
+                onThreadModelChange={async (modelId) => {
+                  if (chat.activeThreadId) await chat.setModel(chat.activeThreadId, modelId)
+                }}
+                onBotUpdated={replaceBot}
+                onOpenAiSettings={() => openSettings('ai')}
+              />
             </>
           )}
           <button
@@ -921,7 +1050,7 @@ export default function App() {
                   <div className="py-12 text-center">
                     <p className="text-[14px] font-medium text-[#4e5148]">开始和 {activeBot.name} 对话</p>
                     <p className="mt-1 text-[12px] text-[#73766c]">
-                      {activeBot.aiProviderId ? '消息会保存在本地数据库中。' : '请先在聊天顶部为这个 Bot 配置 AI。'}
+                      {canSendWithModel ? '消息会保存在本地数据库中。' : '请先在聊天顶部为这个 Bot 配置 AI。'}
                     </p>
                     {chat.thread && (
                       <p className="mx-auto mt-2 max-w-[420px] truncate font-mono text-[10px] text-[#898b82]" title={chat.thread.workspacePath ?? 'Bot 私有工作区'}>
@@ -935,7 +1064,7 @@ export default function App() {
                     {timeline.map((item) => <Fragment key={item.key}>{item.node}</Fragment>)}
                     {chat.activeTurn?.answerText && (
                       <li className="flex items-start gap-2.5">
-                        <BotAvatar bot={activeBot} className="size-6 text-[13px]" />
+                        <BotAvatar bot={activeBot} crowned={activeBot.coordinator} className="size-6 text-[13px]" />
                         <div className="min-w-0 max-w-[calc(100%-2.2rem)] md:pr-9">
                           <p className="mb-1 text-[11px] text-[#605f58]">{activeBot.name}</p>
                           <div className={`${looksLikeMarkdownDocument(chat.activeTurn.answerText) ? 'w-full' : 'w-fit'} max-w-full rounded-[15px] rounded-tl-[5px] bg-[#EFEFEC] px-3 py-2 text-[13px] leading-[1.55] text-[#292b25]`}>
@@ -1059,6 +1188,9 @@ export default function App() {
           </div>
         )}
       </main>
+      )}
+      {roomEditor && <RoomSettingsDialog key={roomEditor === 'new' ? 'new' : roomEditor.id}
+        room={roomEditor === 'new' ? null : roomEditor} bots={bots} onSave={saveRoom} onClose={() => setRoomEditor(null)} />}
       {connectorsOpen && (
         <ConnectorDialog
           connectors={connectors}
@@ -1070,20 +1202,9 @@ export default function App() {
         <SettingsDialog
           key={settingsStartPage}
           health={health}
-          activeBot={activeBot}
           initialPage={settingsStartPage}
-          connectorCount={connectionCount}
-          connectorLoading={connectors.loading}
-          connectorError={connectors.error}
-          connectorToolProviders={connectors.toolProviders}
-          connectorConnectedProviders={[...new Set(connectors.toolAccounts.filter((account) => account.status === 'ACTIVE').map((account) => account.provider))]}
-          connectorStatus={connectors.status}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
-          onRefreshConnectors={() => void connectors.refresh()}
-          onEnsureConnectorSession={connectors.ensureSession}
-          onOpenConnectors={openConnectors}
-          onBotUpdated={replaceBot}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -1134,8 +1255,25 @@ export default function App() {
           key={`${editBot.id}:${editBotTab}`}
           bot={editBot}
           initialTab={editBotTab}
+          configuration={(
+            <BotSettingsPanel
+              bot={editBot}
+              onBotUpdated={replaceBot}
+              onOpenAiSettings={() => {
+                setEditBotId(null)
+                openSettings('ai')
+              }}
+              toolProviders={connectors.toolProviders}
+              connectedProviders={[...new Set(connectors.toolAccounts.filter((account) => account.status === 'ACTIVE').map((account) => account.provider))]}
+              connectorLoading={connectors.loading}
+              onOpenConnectors={() => {
+                setEditBotId(null)
+                openConnectors()
+              }}
+            />
+          )}
           onClose={() => {
-            setEditBot(null)
+            setEditBotId(null)
             setEditBotTab('general')
           }}
           onSave={(patch) => updateBot(editBot.id, patch)}

@@ -23,7 +23,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.HashMap;
+import java.util.function.Function;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openbot.ai.dto.AiModelDto;
 import com.openbot.ai.dto.AiProviderDto;
@@ -34,11 +37,13 @@ import com.openbot.bot.controller.BotMemoryController;
 import com.openbot.bot.controller.BotMemoryMcpController;
 import com.openbot.bot.domain.BotRecord;
 import com.openbot.bot.repository.BotMemoryStore;
+import com.openbot.bot.repository.BotRepository;
 import com.openbot.bot.repository.BotSkillStore;
 import com.openbot.bot.service.BotMemoryTool;
 import com.openbot.bot.service.BotSkillTool;
 import com.openbot.bot.memory.MemoryCaptureService;
 import com.openbot.bot.service.BotService;
+import com.openbot.chat.controller.BotDelegationMcpController;
 import com.openbot.chat.controller.ChatController;
 import com.openbot.chat.controller.ConversationController;
 import com.openbot.chat.domain.AgentEventRecord;
@@ -47,6 +52,7 @@ import com.openbot.chat.domain.ChatMessageRecord;
 import com.openbot.chat.dto.ChatThreadDto;
 import com.openbot.chat.repository.AgentTurnRepository;
 import com.openbot.chat.repository.ChatRepository;
+import com.openbot.chat.repository.DelegationRepository;
 import com.openbot.chat.runtime.AgentTurnRunner;
 import com.openbot.chat.runtime.CodexAgentTurnRunner;
 import com.openbot.chat.runtime.CodexWorkspacePolicy;
@@ -113,6 +119,7 @@ class AgentTurnServiceTest {
                 mock(BotMemoryTool.class),
                 new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
                 scheduleTool,
+                new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 capture,
                 temp.resolve("workspaces").toString()
         );
@@ -178,7 +185,7 @@ class AgentTurnServiceTest {
                 new BotSkillStore(temp.resolve("skills").toString()),
                 mock(BotMemoryTool.class),
                 new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
-                mock(ScheduledTaskTool.class),
+                mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class),
                 temp.resolve("cancel-workspaces").toString()
         );
@@ -215,7 +222,7 @@ class AgentTurnServiceTest {
                 new BotSkillStore(temp.resolve("skills").toString()),
                 mock(BotMemoryTool.class),
                 new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
-                mock(ScheduledTaskTool.class),
+                mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class),
                 temp.resolve("workspaces").toString()
         );
@@ -284,7 +291,7 @@ class AgentTurnServiceTest {
         AgentTurnService service = new AgentTurnService(
                 bots, providers, chats, turns, new AgentEventBroker(), runner,
                 mock(ConnectedAppsRuntimeService.class), memory, skills, mock(BotMemoryTool.class),
-                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class), workspaceRoot
         );
         Path originalWorkspace = temp.resolve("original");
@@ -311,7 +318,7 @@ class AgentTurnServiceTest {
         AgentTurnService resumed = new AgentTurnService(
                 bots, providers, chats, reopened, new AgentEventBroker(), runner,
                 mock(ConnectedAppsRuntimeService.class), memory, skills, mock(BotMemoryTool.class),
-                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class), workspaceRoot
         );
         ChatService conversations = new ChatService(bots, chats, reopened);
@@ -386,7 +393,7 @@ class AgentTurnServiceTest {
                 new BotSkillStore(temp.resolve("skills").toString()),
                 mock(BotMemoryTool.class),
                 new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
-                mock(ScheduledTaskTool.class),
+                mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class),
                 temp.resolve("workspaces").toString()
         );
@@ -478,7 +485,7 @@ class AgentTurnServiceTest {
                     new BotSkillStore(temp.resolve("skills").toString()),
                     mock(BotMemoryTool.class),
                     new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
-                    mock(ScheduledTaskTool.class),
+                    mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                     mock(MemoryCaptureService.class),
                     temp.resolve("workspace").toString()
             );
@@ -531,7 +538,9 @@ class AgentTurnServiceTest {
                     .andExpect(status().isConflict());
             http.perform(get(thread))
                     .andExpect(jsonPath("$.data.activeTurn").isEmpty())
-                    .andExpect(jsonPath("$.data.events[1].data.answers['" + amount + "']").value("实收金额"));
+                    .andExpect(jsonPath("$.data.events[" + (async ? 2 : 1) + "].data.answers['" + amount + "']")
+                            .value("实收金额"))
+                    .andExpect(jsonPath("$.data.receipts[0].usage.inputTokens").value(async ? 50 : 30));
             List<ChatMessageRecord> messages = chats.messages(threadId);
             assertThat(messages).hasSize(2);
             http.perform(get(thread + downloadPath(messages.getLast())))
@@ -553,8 +562,10 @@ class AgentTurnServiceTest {
                     .andExpect(status().isConflict());
             http.perform(get(thread))
                     .andExpect(jsonPath("$.data.activeTurn").isEmpty())
-                    .andExpect(jsonPath("$.data.events[3].type").value("question.requested"))
-                    .andExpect(jsonPath("$.data.events[4].type").value("turn.cancelled"));
+                    .andExpect(jsonPath("$.data.events[?(@.turnId == '%s' && @.type == 'question.requested')]",
+                            nextQuestion.getTurnId()).isNotEmpty())
+                    .andExpect(jsonPath("$.data.events[?(@.turnId == '%s' && @.type == 'turn.cancelled')]",
+                            nextQuestion.getTurnId()).isNotEmpty());
         } finally {
             runner.close();
         }
@@ -583,7 +594,7 @@ class AgentTurnServiceTest {
                 bots, providers, chats, turns, new AgentEventBroker(), runner, mock(ConnectedAppsRuntimeService.class),
                 memory, new BotSkillStore(temp.resolve("skills").toString()), tool,
                 new BotSkillTool(new BotSkillStore(temp.resolve("skills").toString()), "8080"),
-                mock(ScheduledTaskTool.class),
+                mock(ScheduledTaskTool.class), new BotDelegationTool(bots, "8080"), new DelegationRepository(database, new ObjectMapper()),
                 mock(MemoryCaptureService.class),
                 temp.resolve("workspaces").toString()
         );
@@ -653,6 +664,201 @@ class AgentTurnServiceTest {
         assertThat(temp.resolve("notes/bot-1/MEMORY.md")).doesNotExist();
     }
 
+    @Test
+    void conversationModelOverrideOnlyChangesThatConversationAndItsUsage() throws Exception {
+        String file = temp.resolve("thread-model.db").toString();
+        BotService bots = mock(BotService.class);
+        BotRecord bot = new BotRecord("bot-1", "测试 Bot", "", "🤖", "#e7ebf7",
+                "codex", "gpt-6.2-sol", 1, 1);
+        when(bots.get(bot.getId())).thenReturn(bot);
+        AiProviderService providers = mock(AiProviderService.class);
+        when(providers.describe(false)).thenReturn(providerList());
+        when(providers.codexBillingKind()).thenReturn("subscription");
+        ObjectMapper json = new ObjectMapper();
+        ChatRepository chats = new ChatRepository(file);
+        AgentTurnRepository turns = new AgentTurnRepository(file, json);
+        AgentEventBroker events = new AgentEventBroker();
+        BotSkillStore skills = new BotSkillStore(temp.resolve("skills").toString());
+        ImmediateRunner runner = new ImmediateRunner();
+        AgentTurnService service = new AgentTurnService(
+                bots, providers, chats, turns, events, runner, mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), skills, mock(BotMemoryTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class),
+                new BotDelegationTool(bots, "8080"), new DelegationRepository(file, json),
+                mock(MemoryCaptureService.class), temp.resolve("workspaces").toString()
+        );
+        ChatService conversations = new ChatService(bots, chats, turns);
+        MockMvc http = MockMvcBuilders.standaloneSetup(new ChatController(conversations, service, turns, events))
+                .setControllerAdvice(new ApiValidationExceptionHandler()).build();
+        String thread = chats.createThread(bot.getId(), "项目对话", null).getId();
+        String otherThread = chats.createThread(bot.getId(), "另一个对话", null).getId();
+        String endpoint = "/api/bots/" + bot.getId() + "/threads/" + thread + "/model";
+        String override = "{\"modelId\":\"gpt-6.2-astra\"}";
+        String clear = "{\"modelId\":null}";
+
+        http.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(override))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.modelId").value("gpt-6.2-astra"));
+        AgentTurnRecord turn = service.start(bot.getId(), thread, "测试会话模型");
+        assertThat(runner.request.modelId()).isEqualTo("gpt-6.2-astra");
+        assertThat(bot.getAiModel()).isEqualTo("gpt-6.2-sol");
+        http.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(clear))
+                .andExpect(status().isConflict());
+        runner.observer.usageUpdated(Map.of("inputTokens", 100L, "outputTokens", 20L));
+        runner.observer.assistantCompleted("完成");
+        runner.observer.completed();
+        assertThat(turns.eventsForTurn(thread, turn.getId()))
+                .anySatisfy(event -> {
+                    assertThat(event.getType()).isEqualTo("turn.usage");
+                    assertThat(event.getData()).containsEntry("modelId", "gpt-6.2-astra")
+                            .containsEntry("billingKind", "subscription");
+                });
+        service.start(bot.getId(), otherThread, "继续用 Bot 默认");
+        assertThat(runner.request.modelId()).isEqualTo("gpt-6.2-sol");
+        http.perform(put(endpoint).contentType(MediaType.APPLICATION_JSON).content(clear))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.modelId").isEmpty());
+        service.start(bot.getId(), thread, "恢复 Bot 默认");
+        assertThat(runner.request.modelId()).isEqualTo("gpt-6.2-sol");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "cancel", "restart", "review-restart"})
+    void backgroundDelegationReturnsToOriginalChatAndSurvivesRestart(String scenario) throws Exception {
+        String database = temp.resolve("delegation.db").toString();
+        Path workspaces = temp.resolve("workspaces");
+        BotRepository botRepository = new BotRepository(database);
+        botRepository.create(new BotRecord("writer", "写作 Bot", "", "🤖", "#e7ebf7", null, null, 1, 1));
+        BotService bots = mock(BotService.class);
+        for (BotRecord bot : botRepository.findAll()) {
+            bot.setAiProviderId("codex");
+            bot.setAiModel("gpt-6.2-sol");
+            botRepository.update(bot);
+            when(bots.get(bot.getId())).thenAnswer(call -> botRepository.find(bot.getId()).orElseThrow());
+        }
+        botRepository.setCoordinator("backend", true);
+        botRepository.setCoordinator("frontend", true);
+        botRepository.setCoordinator("backend", false);
+        assertThat(botRepository.findAll().stream().filter(BotRecord::isCoordinator).map(BotRecord::getId))
+                .containsExactly("frontend");
+        when(bots.list()).thenAnswer(call -> botRepository.findAll());
+        AiProviderService providers = mock(AiProviderService.class);
+        when(providers.describe(false)).thenReturn(providerList());
+
+        ObjectMapper json = new ObjectMapper();
+        ChatRepository chats = new ChatRepository(database);
+        AgentTurnRepository turns = new AgentTurnRepository(database, json);
+        AgentEventBroker events = new AgentEventBroker();
+        BotSkillStore skills = new BotSkillStore(temp.resolve("skills").toString());
+        BotDelegationTool tool = new BotDelegationTool(bots, "8080");
+        DelegationRepository delegations = new DelegationRepository(database, json);
+        ImmediateRunner runner = new ImmediateRunner();
+        Function<AgentTurnRepository, AgentTurnService> startService = repository -> new AgentTurnService(
+                bots, providers, chats, repository, events, runner, mock(ConnectedAppsRuntimeService.class),
+                new BotMemoryStore(temp.resolve("memory").toString()), skills, mock(BotMemoryTool.class),
+                new BotSkillTool(skills, "8080"), mock(ScheduledTaskTool.class), tool, delegations,
+                mock(MemoryCaptureService.class), workspaces.toString()
+        );
+        AgentTurnService service = startService.apply(turns);
+        DelegationWorker worker = new DelegationWorker(delegations, turns, chats, service, events);
+        MockMvc http = MockMvcBuilders.standaloneSetup(new BotDelegationMcpController(tool, json)).build();
+
+        String sourceThread = chats.createThread("frontend", "项目任务", null).getId();
+        AgentTurnRecord source = service.start("frontend", sourceThread, "并行整理接口和撰写简报", List.of(
+                new MockMultipartFile("files", "api.csv", "text/csv", "path\n/v1\n".getBytes(StandardCharsets.UTF_8))));
+        AgentTurnRunner.AgentTurnObserver sourceObserver = runner.observer;
+        String mcp = URI.create(runner.request.delegationTool().getUrl()).getPath();
+        String list = """
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_teammates"}}
+                """;
+        http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(list))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.content[0].text",
+                        org.hamcrest.Matchers.containsString("backend")));
+        String dispatch = """
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delegate_tasks","arguments":{"jobs":[
+                {"bot_id":"backend","task":"整理接口清单","files":["api.csv"]},
+                {"bot_id":"writer","task":"撰写简报"}
+                ]}}}
+                """;
+        String raw = http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(dispatch))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.result.isError").value(false))
+                .andReturn().getResponse().getContentAsString();
+        JsonNode receipt = json.readTree(json.readTree(raw).at("/result/content/0/text").asText());
+        assertThat(receipt.path("status").asText()).isEqualTo("accepted");
+        String childThread = receipt.at("/jobs/0/threadId").asText();
+        String writerThread = receipt.at("/jobs/1/threadId").asText();
+        assertThat(turns.active(childThread)).isEmpty();
+        http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(dispatch))
+                .andExpect(jsonPath("$.result.isError").value(true));
+
+        sourceObserver.assistantCompleted("已派出");
+        sourceObserver.completed();
+        worker.tick();
+        AgentTurnRecord child = turns.active(childThread).orElseThrow();
+        AgentTurnRecord writer = turns.active(writerThread).orElseThrow();
+        assertThat(child.getDelegationSourceTurnId()).isEqualTo(source.getId());
+        AgentTurnRunner.AgentTurnRequest childRequest = runner.requests.get("backend");
+        assertThat(childRequest.delegationTool()).isNull();
+        assertThat(childRequest.workspace()).isEqualTo(workspaces.resolve("backend"));
+        assertThat(childRequest.prompt()).contains("整理接口清单", "api.csv");
+        assertThat(runner.requests.get("writer").prompt()).doesNotContain("api.csv");
+
+        if ("cancel".equals(scenario)) {
+            service.cancelDelegation("frontend", sourceThread, source.getId());
+            worker.tick();
+            assertThat(turns.find(child.getId()).orElseThrow().getStatus()).isEqualTo("cancelled");
+            assertThat(turns.find(writer.getId()).orElseThrow().getStatus()).isEqualTo("cancelled");
+            assertThat(turns.active(sourceThread)).isEmpty();
+            assertThat(turns.visibleEvents(sourceThread).getLast().getData()).containsEntry("status", "cancelled");
+            return;
+        }
+
+        if ("restart".equals(scenario)) {
+            turns = new AgentTurnRepository(database, json);
+            service = startService.apply(turns);
+            worker = new DelegationWorker(delegations, turns, chats, service, events);
+            worker.tick();
+            AgentTurnRecord recoveredChild = turns.active(childThread).orElseThrow();
+            assertThat(recoveredChild.getRetryOf()).isEqualTo(child.getId());
+            assertThat(turns.active(writerThread).orElseThrow().getRetryOf()).isEqualTo(writer.getId());
+            assertThat(runner.requests.get("backend").prompt()).contains("Check existing work");
+            child = recoveredChild;
+        }
+
+        AgentTurnRecord followUp = service.start("frontend", sourceThread, "汇总时请简短");
+        AgentTurnRunner.AgentTurnObserver followUpObserver = runner.observer;
+        Files.writeString(workspaces.resolve("backend").resolve(child.getOutputPath()).resolve("inventory.md"), "# 接口清单");
+        runner.observers.get("backend").assistantCompleted("两条接口。");
+        runner.observers.get("backend").completed();
+        runner.observers.get("writer").assistantCompleted("简报已写好。");
+        runner.observers.get("writer").completed();
+        worker.tick();
+        assertThat(turns.active(sourceThread).orElseThrow().getId()).isEqualTo(followUp.getId());
+        followUpObserver.assistantCompleted("会简短汇报。");
+        followUpObserver.completed();
+
+        worker.tick();
+        assertThat(runner.request.prompt()).contains("两条接口。", "简报已写好。", "inventory.md");
+        assertThat(runner.request.delegationTool()).isNull();
+        if ("review-restart".equals(scenario)) {
+            AgentTurnRecord interruptedReview = turns.active(sourceThread).orElseThrow();
+            turns = new AgentTurnRepository(database, json);
+            worker = new DelegationWorker(delegations, turns, chats, startService.apply(turns), events);
+            worker.tick();
+            assertThat(turns.active(sourceThread).orElseThrow().getRetryOf()).isEqualTo(interruptedReview.getId());
+            assertThat(runner.request.recoveryHistory().stream().map(message -> message.get("text")))
+                    .contains("汇总时请简短");
+        }
+        runner.observer.assistantCompleted("委派汇总完成。");
+        runner.observer.completed();
+        worker.tick();
+        worker.tick();
+        assertThat(chats.messages(sourceThread).stream().map(ChatMessageRecord::getText))
+                .containsExactly("并行整理接口和撰写简报", "已派出", "汇总时请简短", "会简短汇报。", "委派汇总完成。");
+        assertThat(delegations.activeBatches()).isEmpty();
+        http.perform(post(mcp).contentType(MediaType.APPLICATION_JSON).content(list))
+                .andExpect(status().isNotFound());
+    }
+
     private Path questionFixture() throws Exception {
         Path cli = Files.writeString(temp.resolve("codex-questions"), """
                 #!/usr/bin/env python3
@@ -671,11 +877,16 @@ class AgentTurnServiceTest {
                 def send(**message):
                     print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
 
-                def finish(source, output, choice, title):
+                def usage(input_count):
+                    send(method="thread/tokenUsage/updated", params={"tokenUsage": {"total": {
+                        "inputTokens": input_count, "cachedInputTokens": 0, "outputTokens": input_count // 5}}})
+
+                def finish(source, output, choice, title, input_count=30):
                     column = {"订单金额": "order_amount", "实收金额": "paid_amount"}[choice]
                     with open(source) as file:
                         total = sum(int(row[column]) for row in csv.DictReader(file))
                     (Path(output) / "report.md").write_text(f"# {title}\\n\\n合计：{total}\\n", encoding="utf-8")
+                    usage(input_count)
                     send(method="item/completed", params={"item": {"type": "agentMessage", "text": "报告已生成"}})
                     send(method="turn/completed", params={"turn": {"status": "completed"}})
 
@@ -700,7 +911,7 @@ class AgentTurnServiceTest {
                         if prompt.startswith("The user answered"):
                             answers = json.loads(prompt.splitlines()[-1])
                             send(id=rpc, result={"turn": {"id": "sales-continuation"}})
-                            finish(source, output, answers[0]["answer"], answers[1]["answer"])
+                            finish(source, output, answers[0]["answer"], answers[1]["answer"], 60)
                             continue
                         source = re.search(r'<attached-file path="([^"]+)"', prompt).group(1)
                         output = re.search(r'into ([^ ]+/output)', prompt).group(1)
@@ -711,7 +922,9 @@ class AgentTurnServiceTest {
                                 "delivery": "async", "questions": [
                                     {"title": "按哪列金额统计？", "options": ["订单金额", "实收金额"]},
                                     {"title": "报告用什么标题？", "options": None}]}})
+                            usage(20)
                             send(method="turn/completed", params={"turn": {"status": "completed"}})
+                            usage(30)
                             continue
                         send(id="sales-question", method="item/tool/requestUserInput", params={
                             "threadId": "sales-thread", "turnId": "sales-turn", "itemId": "question-1",
@@ -738,7 +951,7 @@ class AgentTurnServiceTest {
         AiProviderDto codex = new AiProviderDto(
                 "codex", "Codex", true, true, "ready", "0.173.0",
                 "已登录", null,
-                List.of(new AiModelDto("gpt-6.2-sol", "GPT-6.2 Sol")),
+                List.of(new AiModelDto("gpt-6.2-sol", "GPT-6.2 Sol"), new AiModelDto("gpt-6.2-astra", "GPT-6.2 Astra")),
                 "gpt-6.2-sol", "live", "device-code", false, true
         );
         return new AiProviderListDto(List.of(codex), Instant.now());
@@ -748,11 +961,15 @@ class AgentTurnServiceTest {
 
         private AgentTurnObserver observer;
         private AgentTurnRequest request;
+        private final Map<String, AgentTurnRequest> requests = new HashMap<>();
+        private final Map<String, AgentTurnObserver> observers = new HashMap<>();
 
         @Override
         public AgentTurnHandle start(AgentTurnRequest request, AgentTurnObserver observer) {
             this.observer = observer;
             this.request = request;
+            requests.put(request.bot().getId(), request);
+            observers.put(request.bot().getId(), observer);
             return new AgentTurnHandle() {
                 @Override
                 public void approve(String requestId, boolean allow) {

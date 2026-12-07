@@ -126,6 +126,11 @@ public class BotService {
         return botRepository.update(current);
     }
 
+    public List<BotRecord> setCoordinator(String botId, boolean enabled) {
+        botRepository.setCoordinator(botId, enabled);
+        return list();
+    }
+
     public void delete(String botId) {
         deleteDatabaseRecords(botId);
         memory.delete(botId);

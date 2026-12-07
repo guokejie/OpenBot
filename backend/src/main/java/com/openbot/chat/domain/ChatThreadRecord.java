@@ -27,4 +27,11 @@ public final class ChatThreadRecord {
     private boolean archived;
     private long createdAt;
     private long updatedAt;
+
+    private String modelId;
+
+    public ChatThreadRecord(String id, String botId, String title, String nativeSessionId, String workspacePath,
+                            boolean archived, long createdAt, long updatedAt) {
+        this(id, botId, title, nativeSessionId, workspacePath, archived, createdAt, updatedAt, null);
+    }
 }

@@ -1,5 +1,20 @@
 @import "tailwindcss";
 
+.bot-avatar-crown {
+  position: absolute;
+  z-index: 2;
+  top: -22%;
+  right: -16%;
+  display: block;
+  width: 70%;
+  height: auto;
+  overflow: visible;
+  transform: rotate(13deg);
+  transform-origin: 50% 75%;
+  filter: drop-shadow(0 1px 1px #68380e48);
+  pointer-events: none;
+}
+
 @theme {
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }

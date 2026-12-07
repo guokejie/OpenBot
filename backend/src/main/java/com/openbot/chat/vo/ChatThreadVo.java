@@ -15,6 +15,7 @@ public final class ChatThreadVo {
     private final String botId;
     private final String title;
     private final String workspacePath;
+    private final String modelId;
     private final boolean archived;
     private final long createdAt;
     private final long updatedAt;
@@ -30,6 +31,7 @@ public final class ChatThreadVo {
                 chat.getThread().getBotId(),
                 chat.getThread().getTitle(),
                 chat.getThread().getWorkspacePath(),
+                chat.getThread().getModelId(),
                 chat.getThread().isArchived(),
                 chat.getThread().getCreatedAt(),
                 chat.getThread().getUpdatedAt(),

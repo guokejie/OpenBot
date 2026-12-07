@@ -69,8 +69,8 @@ public class BotRepository {
 
     public List<BotRecord> findAll() {
         String sql = "SELECT id, name, description, soul, avatar, color, ai_provider_id, ai_model, pinned, "
-                + "connected_apps_enabled, connector_scopes, created_at, updated_at "
-                + "FROM bots ORDER BY pinned DESC, created_at, id";
+                + "connected_apps_enabled, connector_scopes, created_at, updated_at, c.bot_id IS NOT NULL AS coordinator "
+                + "FROM bots LEFT JOIN bot_coordinator c ON c.bot_id = bots.id ORDER BY pinned DESC, created_at, id";
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet rows = statement.executeQuery()) {
@@ -86,8 +86,8 @@ public class BotRepository {
 
     public Optional<BotRecord> find(String id) {
         String sql = "SELECT id, name, description, soul, avatar, color, ai_provider_id, ai_model, pinned, "
-                + "connected_apps_enabled, connector_scopes, created_at, updated_at "
-                + "FROM bots WHERE id = ?";
+                + "connected_apps_enabled, connector_scopes, created_at, updated_at, c.bot_id IS NOT NULL AS coordinator "
+                + "FROM bots LEFT JOIN bot_coordinator c ON c.bot_id = bots.id WHERE id = ?";
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, id);
@@ -155,7 +155,29 @@ public class BotRepository {
         }
     }
 
+    public void setCoordinator(String botId, boolean enabled) {
+        String sql = enabled ? """
+                INSERT INTO bot_coordinator (slot, bot_id)
+                SELECT 1, id FROM bots WHERE id = ?
+                ON CONFLICT(slot) DO UPDATE SET bot_id = excluded.bot_id
+                """ : "DELETE FROM bot_coordinator WHERE bot_id = ?";
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, botId);
+            if (statement.executeUpdate() == 0 && enabled) {
+                throw new BotException(BotException.Reason.NOT_FOUND, "Bot 不存在");
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
     public boolean delete(Connection connection, String id) throws SQLException {
+        try (PreparedStatement coordinator = connection.prepareStatement(
+                "DELETE FROM bot_coordinator WHERE bot_id = ?")) {
+            coordinator.setString(1, id);
+            coordinator.executeUpdate();
+        }
         try (PreparedStatement statement = connection.prepareStatement("DELETE FROM bots WHERE id = ?")) {
             statement.setString(1, id);
             return statement.executeUpdate() > 0;
@@ -205,6 +227,12 @@ public class BotRepository {
         SqliteConnections.enableWal(databaseUrl);
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
             statement.execute(SCHEMA);
+            statement.execute("""
+                    CREATE TABLE IF NOT EXISTS bot_coordinator (
+                      slot INTEGER PRIMARY KEY CHECK(slot = 1),
+                      bot_id TEXT NOT NULL
+                    )
+                    """);
             statement.execute("""
                     CREATE TABLE IF NOT EXISTS pending_bot_memory_deletions (
                       bot_id TEXT PRIMARY KEY
@@ -280,7 +308,7 @@ public class BotRepository {
     }
 
     private BotRecord read(ResultSet row) throws SQLException {
-        return new BotRecord(
+        BotRecord bot = new BotRecord(
                 row.getString("id"),
                 row.getString("name"),
                 row.getString("description"),
@@ -295,6 +323,8 @@ public class BotRepository {
                 row.getLong("created_at"),
                 row.getLong("updated_at")
         );
+        bot.setCoordinator(row.getBoolean("coordinator"));
+        return bot;
     }
 
     private String writeConnectorScopes(Map<String, String> connectorScopes) {

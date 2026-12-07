@@ -67,11 +67,19 @@ class CodexAgentTurnRunnerTest {
                         override = next(arg for arg in sys.argv if arg.startswith("mcp_servers={"))
                         assert '"inherited"={enabled=false,command="false"}' in override
                         assert '"personal-http"={enabled=false,url="http://127.0.0.1:1"}' in override
+                        mounts = {"inherited": {"enabled": Path("mcp-override-ignored").exists()},
+                                  "personal-http": {"enabled": False}}
+                        for arg in sys.argv:
+                            if arg.startswith("mcp_servers.openbot_delegation.url="):
+                                mounts["openbot_delegation"] = {"url": json.loads(arg.split("=", 1)[1])}
+                        if Path("with-delegation").exists():
+                            assert mounts["openbot_delegation"]["url"].endswith("/bot-delegation/mcp/test")
+                        else:
+                            assert "openbot_delegation" not in mounts
                         send({"jsonrpc": "2.0", "id": request_id, "result": {"config": {"features": {
                             "shell_tool": "features.shell_tool=false" not in sys.argv,
                             "unified_exec": "features.unified_exec=false" not in sys.argv},
-                            "mcp_servers": {"inherited": {"enabled": Path("mcp-override-ignored").exists()},
-                                            "personal-http": {"enabled": False}}}}})
+                            "mcp_servers": mounts}}})
                     elif method in ("thread/start", "thread/resume"):
                         if method == "thread/resume" and Path("missing-session").exists():
                             send({"jsonrpc": "2.0", "id": request_id,
@@ -141,6 +149,9 @@ class CodexAgentTurnRunnerTest {
         if (loseSession) {
             Files.createFile(workspace.resolve("missing-session"));
         }
+        if (resume) {
+            Files.createFile(workspace.resolve("with-delegation"));
+        }
         AgentTurnRunner.AgentTurnHandle handle = runner.start(
                 new Request(workspace, "请检查目录", resume ? "session-1" : null, memoryEnabled, expectedNotes),
                 observer
@@ -166,8 +177,13 @@ class CodexAgentTurnRunnerTest {
         if (resume && !loseSession) {
             assertThat(threadRequest.path("params").path("threadId").asText()).isEqualTo("session-1");
         }
-        assertThat(threadRequest.path("params").path("developerInstructions").asText())
-                .doesNotContain("OpenBot memory for this turn", "weekly report.");
+        String instructions = threadRequest.path("params").path("developerInstructions").asText();
+        assertThat(instructions).doesNotContain("OpenBot memory for this turn", "weekly report.");
+        if (resume) {
+            assertThat(instructions).contains("list_teammates", "delegate_task");
+        } else {
+            assertThat(instructions).doesNotContain("delegate_task");
+        }
         JsonNode turnRequest = json.readTree(workspace.resolve("turn-request.json").toFile());
         assertThat(turnRequest.path("params").path("threadId").asText()).isEqualTo("session-1");
         String input = turnRequest.path("params").path("input").path(0).path("text").asText();
@@ -239,6 +255,12 @@ class CodexAgentTurnRunnerTest {
         public McpServerMount memoryTool() {
             return memoryEnabled
                     ? new McpServerMount("http://127.0.0.1:8080/api/internal/bot-memory/mcp/test", "test") : null;
+        }
+
+        @Override
+        public McpServerMount delegationTool() {
+            return sessionId == null ? null : new McpServerMount(
+                    "http://127.0.0.1:8080/api/internal/bot-delegation/mcp/test", "test");
         }
 
         @Override

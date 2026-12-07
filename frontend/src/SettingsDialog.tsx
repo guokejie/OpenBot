@@ -1,37 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
 import AiProviderSettings from './AiProviderSettings'
-import BotSettingsPanel from './BotSettingsPanel'
-import type { Bot } from './useBots'
-import type { ConnectorStatus } from './useConnectors'
+import SpendingSettings from './SpendingSettings'
 
 export type BackendHealth = 'pending' | 'online' | 'offline'
 
-type SettingsPage = 'overview' | 'bot' | 'ai' | 'connectors' | 'appearance'
+type SettingsPage = 'overview' | 'ai' | 'spending' | 'appearance'
 
 interface Props {
   health: BackendHealth
-  activeBot: Bot | null
   initialPage?: SettingsPage
-  connectorCount: number
-  connectorLoading: boolean
-  connectorError: string | null
-  connectorToolProviders: string[]
-  connectorConnectedProviders: string[]
-  connectorStatus: ConnectorStatus
   sidebarOpen: boolean
   onToggleSidebar: () => void
-  onRefreshConnectors: () => void
-  onEnsureConnectorSession: () => Promise<ConnectorStatus>
-  onOpenConnectors: () => void
-  onBotUpdated: (bot: Bot) => void
   onClose: () => void
 }
 
 const pages: Array<{ id: SettingsPage; label: string; mark: string }> = [
   { id: 'overview', label: '概览', mark: '◫' },
-  { id: 'bot', label: 'Bot', mark: '◎' },
   { id: 'ai', label: 'AI', mark: '✦' },
-  { id: 'connectors', label: '连接器', mark: '⌘' },
+  { id: 'spending', label: '花费', mark: '＄' },
   { id: 'appearance', label: '外观', mark: '◐' },
 ]
 
@@ -89,26 +75,13 @@ function Switch({
 
 export default function SettingsDialog({
   health,
-  activeBot,
   initialPage = 'overview',
-  connectorCount,
-  connectorLoading,
-  connectorError,
-  connectorToolProviders,
-  connectorConnectedProviders,
-  connectorStatus,
   sidebarOpen,
   onToggleSidebar,
-  onRefreshConnectors,
-  onEnsureConnectorSession,
-  onOpenConnectors,
-  onBotUpdated,
   onClose,
 }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [page, setPage] = useState<SettingsPage>(initialPage)
-  const [sessionChecking, setSessionChecking] = useState(false)
-  const [sessionError, setSessionError] = useState<string | null>(null)
   const address = typeof window === 'undefined' ? 'localhost' : window.location.host
 
   useEffect(() => {
@@ -117,24 +90,6 @@ export default function SettingsDialog({
       dialog.showModal()
     }
   }, [])
-
-  function openConnectors() {
-    dialogRef.current?.close()
-    window.requestAnimationFrame(onOpenConnectors)
-  }
-
-  async function ensureConnectorSession() {
-    if (sessionChecking) return
-    setSessionChecking(true)
-    setSessionError(null)
-    try {
-      await onEnsureConnectorSession()
-    } catch (cause) {
-      setSessionError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSessionChecking(false)
-    }
-  }
 
   return (
     <dialog
@@ -195,12 +150,6 @@ export default function SettingsDialog({
                       </p>
                     </div>
                   </div>
-
-                  <div className="mt-5 rounded-xl border border-[#dfded7] bg-[#fffefa] px-4 py-3.5">
-                    <p className="text-[13px] leading-5">
-                      这是你的本地 OpenBot 工作区。Bot 对话、连接器和界面设置都从这里管理。
-                    </p>
-                  </div>
                 </section>
 
                 <section aria-labelledby="settings-status-title" className="mt-6">
@@ -212,113 +161,13 @@ export default function SettingsDialog({
                         {healthText[health]}
                       </span>
                     </SettingRow>
-                    <SettingRow title="连接器" description={connectorCount > 0 ? `${connectorCount} 个账号已连接。` : '还没有连接账号。'}>
-                      <button
-                        type="button"
-                        onClick={openConnectors}
-                        className="shrink-0 rounded-lg border border-[#d9d9d0] bg-[#f6f5f0] px-3 py-1.5 text-[12px] font-medium hover:bg-[#ecece5]"
-                      >
-                        管理
-                      </button>
-                    </SettingRow>
-                  </div>
-                </section>
-
-                <section aria-labelledby="settings-sidebar-title" className="mt-6">
-                  <h3 id="settings-sidebar-title" className="mb-2 text-[13px] font-semibold">在侧栏中</h3>
-                  <div className="overflow-hidden rounded-xl border border-[#dfded7] bg-[#fffefa]">
-                    <SettingRow title="显示 Bot 列表" description="隐藏后可以从聊天顶部重新显示。">
-                      <Switch checked={sidebarOpen} onChange={onToggleSidebar} label="显示 Bot 列表" />
-                    </SettingRow>
                   </div>
                 </section>
               </div>
             )}
 
-            {page === 'bot' && (
-              activeBot
-                ? (
-                    <BotSettingsPanel
-                      bot={activeBot}
-                      onBotUpdated={onBotUpdated}
-                      onOpenAiSettings={() => setPage('ai')}
-                      toolProviders={connectorToolProviders}
-                      connectedProviders={connectorConnectedProviders}
-                      connectorLoading={connectorLoading}
-                      onOpenConnectors={openConnectors}
-                    />
-                  )
-                : <p role="status" className="text-[13px] text-[#686b62]">请先选择一个 Bot。</p>
-            )}
-
-            {page === 'ai' && (
-              <AiProviderSettings />
-            )}
-
-            {page === 'connectors' && (
-              <div className="mx-auto max-w-[590px]">
-                <h3 className="text-[17px] font-semibold">连接器</h3>
-                <p className="mt-1 text-[13px] leading-5 text-[#686b62]">
-                  管理这台设备上的 GitHub、Gmail 和其他已连接服务。
-                </p>
-
-                <div className="mt-5 overflow-hidden rounded-xl border border-[#dfded7] bg-[#fffefa]">
-                  <SettingRow
-                    title="本机身份"
-                    description={connectorStatus.configured ? '重启或更换浏览器后仍使用同一个 Composio 用户。' : '配置 Composio API Key 后会创建本机身份。'}
-                  >
-                    <span className="max-w-[190px] truncate rounded-md bg-[#EFEFEC] px-2 py-1 font-mono text-[10px] text-[#60635b]" title={connectorStatus.composioUserId}>
-                      {connectorStatus.composioUserId || '未创建'}
-                    </span>
-                  </SettingRow>
-                  <SettingRow
-                    title="连接会话"
-                    description={connectorStatus.sessionReady ? '已保存可复用的 Composio Session。' : '首次使用时创建；失效后会用同一用户重建。'}
-                  >
-                    <button
-                      type="button"
-                      disabled={!connectorStatus.configured || sessionChecking}
-                      onClick={() => void ensureConnectorSession()}
-                      className="shrink-0 rounded-lg border border-[#d9d9d0] bg-[#EFEFEC] px-3 py-1.5 text-[12px] font-medium hover:bg-[#e6e6e2] disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {sessionChecking ? '准备中…' : connectorStatus.sessionReady ? '检查会话' : '创建会话'}
-                    </button>
-                  </SettingRow>
-                  <SettingRow title="已连接账号" description={connectorCount > 0 ? `${connectorCount} 个账号可用于 OpenBot。` : '还没有连接账号。'}>
-                    <span className="rounded-full bg-[#EFEFEC] px-2 py-1 text-[11px] font-medium text-[#55584f]">{connectorCount}</span>
-                  </SettingRow>
-                  <SettingRow title="检查连接状态" description="重新读取本机身份下的已连接账号。">
-                    <button
-                      type="button"
-                      disabled={connectorLoading}
-                      onClick={onRefreshConnectors}
-                      className="shrink-0 rounded-lg border border-[#d9d9d0] bg-[#f6f5f0] px-3 py-1.5 text-[12px] font-medium hover:bg-[#ecece5] disabled:cursor-wait disabled:opacity-60"
-                    >
-                      {connectorLoading ? '检查中…' : '重新检查'}
-                    </button>
-                  </SettingRow>
-                </div>
-
-                {connectorError && (
-                  <p role="alert" className="mt-3 rounded-lg border border-[#ead4cf] bg-[#fff7f4] px-3 py-2 text-[12px] leading-5 text-[#8d3e35]">
-                    {connectorError}
-                  </p>
-                )}
-                {sessionError && (
-                  <p role="alert" className="mt-3 rounded-lg border border-[#ead4cf] bg-[#fff7f4] px-3 py-2 text-[12px] leading-5 text-[#8d3e35]">
-                    {sessionError}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  onClick={openConnectors}
-                  className="mt-5 w-full rounded-xl border border-[#d2d2cb] bg-[#EFEFEC] px-4 py-2.5 text-[13px] font-medium text-[#3f423c] hover:bg-[#e6e6e2]"
-                >
-                  管理连接器
-                </button>
-              </div>
-            )}
+            {page === 'ai' && <AiProviderSettings />}
+            {page === 'spending' && <SpendingSettings />}
 
             {page === 'appearance' && (
               <div className="mx-auto max-w-[590px]">
@@ -328,8 +177,8 @@ export default function SettingsDialog({
                 </p>
 
                 <div className="mt-5 overflow-hidden rounded-xl border border-[#dfded7] bg-[#fffefa]">
-                  <SettingRow title="Bot 列表" description="在左侧显示 Bot 列表和账户入口。">
-                    <Switch checked={sidebarOpen} onChange={onToggleSidebar} label="在左侧显示 Bot 列表" />
+                  <SettingRow title="显示侧栏" description="隐藏后可以从聊天顶部重新显示。">
+                    <Switch checked={sidebarOpen} onChange={onToggleSidebar} label="显示侧栏" />
                   </SettingRow>
                   <SettingRow title="界面大小" description="当前使用适合桌面和手机的自动布局。" />
                 </div>

@@ -7,7 +7,9 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.openbot.chat.domain.AgentEventRecord;
+import com.openbot.chat.domain.ChatException;
 import com.openbot.chat.domain.ChatFile;
 import com.openbot.chat.dto.ApprovalDecisionDto;
 import com.openbot.chat.dto.ChatThreadDto;
@@ -31,6 +33,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -57,6 +60,18 @@ public class ChatController {
         this.turns = turns;
         this.turnRepository = turnRepository;
         this.events = events;
+    }
+
+    @PutMapping("/model")
+    public ApiResponse<ChatThreadVo> updateModel(
+            @PathVariable String botId, @PathVariable String threadId, @RequestBody JsonNode body
+    ) {
+        JsonNode model = body.get("modelId");
+        if (model == null || !(model.isTextual() || model.isNull())) {
+            throw new ChatException(ChatException.Reason.BAD_REQUEST, "请提供模型 ID，或用 null 跟随 Bot 默认模型");
+        }
+        turns.updateThreadModel(botId, threadId, model.asText(null));
+        return ApiResponse.success(ChatThreadVo.from(chats.thread(botId, threadId)));
     }
 
     @PostMapping(value = "/turns", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -131,6 +146,14 @@ public class ChatController {
         return ApiResponse.success(AgentTurnVo.from(turns.cancel(botId, threadId, turnId)));
     }
 
+    @PostMapping("/turns/{turnId}/delegation/cancel")
+    public ApiResponse<Void> cancelDelegation(
+            @PathVariable String botId, @PathVariable String threadId, @PathVariable String turnId
+    ) {
+        turns.cancelDelegation(botId, threadId, turnId);
+        return ApiResponse.success(null);
+    }
+
     @PostMapping("/turns/{turnId}/approval")
     public ApiResponse<Void> approve(
             @PathVariable String botId,
@@ -182,19 +205,18 @@ public class ChatController {
                 }
                 while (subscription.isOpen()) {
                     AgentEventRecord event = queue.poll(1, java.util.concurrent.TimeUnit.SECONDS);
-                    if (event == null) {
+                    if (event != null || System.currentTimeMillis() - lastWireAt >= 15_000) {
+                        queue.clear();
+                        for (AgentEventRecord persisted : turnRepository.events(threadId, lastSent)) {
+                            send(emitter, persisted);
+                            lastSent = persisted.getId();
+                            lastWireAt = System.currentTimeMillis();
+                        }
                         if (System.currentTimeMillis() - lastWireAt >= 15_000) {
                             emitter.send(SseEmitter.event().name("ping").data(Map.of()));
                             lastWireAt = System.currentTimeMillis();
                         }
-                        continue;
                     }
-                    if (event.getId() <= lastSent) {
-                        continue;
-                    }
-                    send(emitter, event);
-                    lastSent = event.getId();
-                    lastWireAt = System.currentTimeMillis();
                 }
                 emitter.complete();
             } catch (InterruptedException exception) {

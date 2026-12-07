@@ -11,6 +11,7 @@ export interface Bot {
   aiProviderId: string | null
   aiModel: string | null
   pinned: boolean
+  coordinator: boolean
   connectedAppsEnabled: boolean
   connectorScopes: Record<string, 'read' | 'write'>
   createdAt: number
@@ -65,10 +66,19 @@ export function useBots() {
     return created
   }, [])
 
+  const setCoordinator = useCallback(async (id: string, enabled: boolean) => {
+    const next = await apiRequest<Bot[]>(
+      `/api/bots/${encodeURIComponent(id)}/coordinator`,
+      enabled ? 'PUT' : 'DELETE',
+    )
+    const coordinatorId = next.find((bot) => bot.coordinator)?.id
+    setBots((current) => current.map((bot) => ({ ...bot, coordinator: bot.id === coordinatorId })))
+  }, [])
+
   const deleteBot = useCallback(async (id: string) => {
     await apiRequest<boolean>(`/api/bots/${encodeURIComponent(id)}`, 'DELETE')
     setBots((current) => current.filter((bot) => bot.id !== id))
   }, [])
 
-  return { bots, loading, error, reload, updateBot, replaceBot, createBot, deleteBot }
+  return { bots, loading, error, reload, updateBot, replaceBot, createBot, setCoordinator, deleteBot }
 }

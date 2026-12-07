@@ -58,7 +58,7 @@ public class ChatRepository {
             );
             """;
     private static final String THREAD_COLUMNS =
-            "id, bot_id, title, native_session_id, workspace_path, archived, created_at, updated_at";
+            "id, bot_id, title, native_session_id, workspace_path, archived, created_at, updated_at, model_id";
 
     private final String databaseUrl;
 
@@ -76,6 +76,7 @@ public class ChatRepository {
 
     public List<ChatThreadRecord> threadsForBot(String botId, boolean includeArchived) {
         String sql = "SELECT " + THREAD_COLUMNS + " FROM bot_threads WHERE bot_id = ?"
+                + " AND NOT EXISTS (SELECT 1 FROM project_room_steps s WHERE s.thread_id = bot_threads.id)"
                 + (includeArchived ? "" : " AND archived = 0")
                 + " ORDER BY updated_at DESC, created_at DESC, id";
         try (Connection connection = open();
@@ -125,14 +126,19 @@ public class ChatRepository {
                 now
         );
         DomainValidation.validate(thread);
-        String sql = "INSERT INTO bot_threads(" + THREAD_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-        try (Connection connection = open();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            bindThread(statement, thread);
-            statement.executeUpdate();
+        try (Connection connection = open()) {
+            insertThread(connection, thread);
             return thread;
         } catch (SQLException exception) {
             throw databaseFailure(exception);
+        }
+    }
+
+    static void insertThread(Connection connection, ChatThreadRecord thread) throws SQLException {
+        String sql = "INSERT INTO bot_threads(" + THREAD_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            bindThread(statement, thread);
+            statement.executeUpdate();
         }
     }
 
@@ -169,6 +175,29 @@ public class ChatRepository {
             statement.setString(6, threadId);
             if (statement.executeUpdate() == 0) {
                 throw new ChatException(ChatException.Reason.NOT_FOUND, "对话不存在");
+            }
+            return thread(threadId);
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public ChatThreadRecord updateModel(String threadId, String modelId) {
+        String sql = """
+                UPDATE bot_threads SET model_id = ?, updated_at = ?
+                WHERE id = ? AND NOT EXISTS (
+                  SELECT 1 FROM agent_turns WHERE thread_id = ? AND status = 'running'
+                )
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, modelId);
+            statement.setLong(2, System.currentTimeMillis());
+            statement.setString(3, threadId);
+            statement.setString(4, threadId);
+            if (statement.executeUpdate() == 0) {
+                thread(threadId);
+                throw new ChatException(ChatException.Reason.CONFLICT, "请先停止当前任务再切换会话模型");
             }
             return thread(threadId);
         } catch (SQLException exception) {
@@ -269,7 +298,7 @@ public class ChatRepository {
         String sql = """
                 SELECT m.* FROM messages m
                 WHERE m.thread_id = ? AND m.role IN ('user', 'assistant') AND trim(m.text) <> ''
-                  AND m.rowid < (SELECT rowid FROM messages WHERE id = ? AND thread_id = m.thread_id)
+                  AND m.rowid < COALESCE((SELECT rowid FROM messages WHERE id = ? AND thread_id = m.thread_id), 9223372036854775807)
                 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
                 """;
         try (Connection connection = open();
@@ -283,6 +312,28 @@ public class ChatRepository {
                     messages.add(readMessage(rows));
                 }
                 return messages;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public List<ChatAttachment> attachments(String threadId, String messageId) {
+        String sql = """
+                SELECT a.id, a.name, length(a.content) AS size
+                FROM chat_attachments a JOIN messages m ON m.id = a.message_id
+                WHERE m.thread_id = ? AND m.id = ? ORDER BY a.rowid
+                """;
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, threadId);
+            statement.setString(2, messageId);
+            try (ResultSet rows = statement.executeQuery()) {
+                List<ChatAttachment> attachments = new ArrayList<>();
+                while (rows.next()) {
+                    attachments.add(new ChatAttachment(rows.getString("id"), rows.getString("name"), rows.getLong("size")));
+                }
+                return attachments;
             }
         } catch (SQLException exception) {
             throw databaseFailure(exception);
@@ -316,11 +367,12 @@ public class ChatRepository {
                 FROM messages m
                 JOIN bot_threads t ON t.id = m.thread_id
                 LEFT JOIN bots b ON b.id = t.bot_id
-                WHERE lower(m.text) LIKE ? ESCAPE '\\'
+                WHERE (lower(m.text) LIKE ? ESCAPE '\\'
                    OR EXISTS (
                        SELECT 1 FROM chat_attachments a
                        WHERE a.message_id = m.id AND lower(a.name) LIKE ? ESCAPE '\\'
-                   )
+                   ))
+                  AND NOT EXISTS (SELECT 1 FROM project_room_steps s WHERE s.thread_id = t.id)
                 ORDER BY m.created_at DESC, m.id
                 LIMIT ?
                 """;
@@ -364,6 +416,7 @@ public class ChatRepository {
                 LEFT JOIN bots b ON b.id = t.bot_id
                 WHERE lower(e.data) LIKE ? ESCAPE '\\'
                   AND e.type IN ('tool.started', 'tool.completed', 'turn.failed', 'turn.completed')
+                  AND NOT EXISTS (SELECT 1 FROM project_room_steps s WHERE s.thread_id = t.id)
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT ?
                 """;
@@ -479,8 +532,12 @@ public class ChatRepository {
     private void initialize() {
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
             statement.execute(THREAD_TABLE);
+            RoomRepository.initialize(statement);
             if (!hasColumn(connection, "bot_threads", "workspace_path")) {
                 migrateLegacyThreads(connection);
+            }
+            if (!hasColumn(connection, "bot_threads", "model_id")) {
+                statement.execute("ALTER TABLE bot_threads ADD COLUMN model_id TEXT");
             }
             statement.execute(MESSAGE_TABLE);
             if (!hasColumn(connection, "messages", "source_thread_id")) {
@@ -544,7 +601,7 @@ public class ChatRepository {
         }
     }
 
-    private void bindThread(PreparedStatement statement, ChatThreadRecord thread) throws SQLException {
+    private static void bindThread(PreparedStatement statement, ChatThreadRecord thread) throws SQLException {
         statement.setString(1, thread.getId());
         statement.setString(2, thread.getBotId());
         statement.setString(3, thread.getTitle());
@@ -553,6 +610,7 @@ public class ChatRepository {
         statement.setInt(6, thread.isArchived() ? 1 : 0);
         statement.setLong(7, thread.getCreatedAt());
         statement.setLong(8, thread.getUpdatedAt());
+        statement.setString(9, thread.getModelId());
     }
 
     private Connection open() throws SQLException {
@@ -568,7 +626,8 @@ public class ChatRepository {
                 row.getString("workspace_path"),
                 row.getInt("archived") != 0,
                 row.getLong("created_at"),
-                row.getLong("updated_at")
+                row.getLong("updated_at"),
+                row.getString("model_id")
         );
     }
 

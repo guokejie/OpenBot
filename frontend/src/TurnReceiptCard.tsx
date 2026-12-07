@@ -3,7 +3,8 @@ import type { TurnFileChange, TurnReceipt } from './useChatThread'
 
 interface Props {
   receipt: TurnReceipt
-  onRetry: (turnId: string, acknowledgeActivity: boolean) => Promise<void>
+  hidePrompt?: boolean
+  onRetry?: (turnId: string, acknowledgeActivity: boolean) => Promise<void>
   onDiagnostics: (turnId: string) => void
   onOpenWorkspace: () => void
 }
@@ -70,7 +71,7 @@ function Diff({ file }: { file: TurnFileChange }) {
   )
 }
 
-export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpenWorkspace }: Props) {
+export default function TurnReceiptCard({ receipt, hidePrompt = false, onRetry, onDiagnostics, onOpenWorkspace }: Props) {
   const [open, setOpen] = useState(receipt.status !== 'completed')
   const [selectedPath, setSelectedPath] = useState(receipt.files[0]?.path ?? '')
   const [retrying, setRetrying] = useState(false)
@@ -78,7 +79,7 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
   const [acknowledgeActivity, setAcknowledgeActivity] = useState(false)
   const selected = receipt.files.find((file) => file.path === selectedPath) ?? receipt.files[0]
   const terminal = receipt.status === 'completed' || receipt.status === 'failed' || receipt.status === 'cancelled'
-  const canRetry = receipt.status === 'failed' || receipt.status === 'cancelled'
+  const canRetry = Boolean(onRetry) && (receipt.status === 'failed' || receipt.status === 'cancelled')
 
   const requiresReview = canRetry && receipt.externalActivity.length > 0
 
@@ -89,7 +90,7 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
   }, [receipt.files, selectedPath])
 
   async function retry() {
-    if (retrying || (requiresReview && !acknowledgeActivity)) return
+    if (!onRetry || retrying || (requiresReview && !acknowledgeActivity)) return
     setRetrying(true)
     setRetryError('')
     try {
@@ -123,7 +124,7 @@ export default function TurnReceiptCard({ receipt, onRetry, onDiagnostics, onOpe
 
         {open && (
           <div className="space-y-3 border-t border-black/[0.06] px-3 py-3">
-            {receipt.prompt && (
+            {!hidePrompt && receipt.prompt && (
               <p className="line-clamp-3 whitespace-pre-wrap text-[11px] leading-5 text-[#5f6259]">
                 <span className="font-medium text-[#3f423a]">原始任务：</span>{receipt.prompt}
               </p>

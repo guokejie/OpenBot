@@ -45,6 +45,16 @@ public class BotController {
         return ApiResponse.success(BotVo.from(botService.update(id, body)));
     }
 
+    @PutMapping("/{id}/coordinator")
+    public ApiResponse<List<BotVo>> setCoordinator(@PathVariable String id) {
+        return ApiResponse.success(botService.setCoordinator(id, true).stream().map(BotVo::from).toList());
+    }
+
+    @DeleteMapping("/{id}/coordinator")
+    public ApiResponse<List<BotVo>> clearCoordinator(@PathVariable String id) {
+        return ApiResponse.success(botService.setCoordinator(id, false).stream().map(BotVo::from).toList());
+    }
+
     @DeleteMapping("/{id}")
     public ApiResponse<Boolean> delete(@PathVariable String id) {
         botService.delete(id);

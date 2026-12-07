@@ -86,6 +86,7 @@ export default function ConnectorDialog({ connectors, onClose, offsetForSidebar 
   const [tokenFormOpen, setTokenFormOpen] = useState(false)
   const [tokenDraft, setTokenDraft] = useState('')
   const [codeCopied, setCodeCopied] = useState(false)
+  const [checkingConnections, setCheckingConnections] = useState(false)
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   const searching = words.length > 0
   const { accounts, availableProviders, github, pending, busy, error, loading, authorize, disconnect, refresh, stopWaiting } = connectors
@@ -254,6 +255,15 @@ export default function ConnectorDialog({ connectors, onClose, offsetForSidebar 
     await copyGithubCode()
   }
 
+  async function checkConnections() {
+    setCheckingConnections(true)
+    try {
+      await refresh()
+    } finally {
+      setCheckingConnections(false)
+    }
+  }
+
   return (
     <dialog
       ref={dialogRef}
@@ -336,6 +346,39 @@ export default function ConnectorDialog({ connectors, onClose, offsetForSidebar 
         </header>
 
         <div ref={setScrollElement} key={selected ? `detail:${selected.slug}` : manage ? 'management' : `catalog:${category ?? ''}`} className="min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-5 [scrollbar-gutter:stable] sm:px-6 sm:pt-8 sm:pb-6">
+          {manage && !selected && !searching && (
+            <details className="mb-4 rounded-xl border border-[#e7e6de] bg-[#fffefa] px-4 py-3 text-[13px]">
+              <summary className="cursor-pointer font-medium">连接诊断</summary>
+              <dl className="mt-3 space-y-2 text-[12px] text-[#62655b]">
+                <div className="flex flex-wrap items-center gap-x-3">
+                  <dt>本机 Composio 身份</dt>
+                  <dd className="break-all font-mono">{connectors.status.composioUserId || '未创建'}</dd>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3">
+                  <dt>Composio 会话</dt>
+                  <dd>{connectors.status.sessionReady ? '已就绪' : connectors.status.configured ? '尚未创建' : '未配置'}</dd>
+                </div>
+              </dl>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={!connectors.status.configured || busy}
+                  onClick={() => void connectors.ensureSession().catch(() => undefined)}
+                  className={`${buttonStyle} disabled:opacity-50`}
+                >
+                  {connectors.status.sessionReady ? '检查会话' : '创建会话'}
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || checkingConnections}
+                  onClick={() => void checkConnections()}
+                  className={`${buttonStyle} disabled:opacity-50`}
+                >
+                  {checkingConnections ? '检查中…' : '重新检查连接'}
+                </button>
+              </div>
+            </details>
+          )}
           {selected ? (
             <section aria-labelledby="connector-detail-title" className="rounded-xl border border-[#e7e6de] bg-[#fffefa] p-4 sm:p-5">
               <div className="flex items-start gap-3">

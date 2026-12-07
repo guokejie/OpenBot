@@ -108,10 +108,14 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
         private volatile String codexTurnId;
         private volatile String lastError;
         private volatile boolean sawAssistantDelta;
-        private boolean usageBaselineSet;
-        private long usageInputBaseline;
-        private long usageOutputBaseline;
-        private long usageCachedInputBaseline;
+        private volatile int usageStartRequestId;
+        private String activeUsageTurnId;
+        private long lastInputTokens;
+        private long lastOutputTokens;
+        private long lastCachedInputTokens;
+        private long turnInputTokens;
+        private long turnOutputTokens;
+        private long turnCachedInputTokens;
         private ScheduledFuture<?> timeout;
         private long timeoutGeneration;
 
@@ -142,6 +146,7 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                 addMcpMount(command, "openbot_memory", request.memoryTool());
                 addMcpMount(command, "openbot_skills", request.skillsTool());
                 addMcpMount(command, "openbot_schedules", request.schedulesTool());
+                addMcpMount(command, "openbot_delegation", request.delegationTool());
                 process = new ProcessBuilder(command)
                         .directory(request.workspace().toFile())
                         .redirectErrorStream(false)
@@ -256,7 +261,8 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                     throw new IllegalStateException("Codex 返回了无效的 MCP 配置，任务未开始。");
                 }
                 if (!"openbot_connected_apps".equals(name) && !"openbot_memory".equals(name)
-                        && !"openbot_skills".equals(name) && !"openbot_schedules".equals(name)) {
+                        && !"openbot_skills".equals(name) && !"openbot_schedules".equals(name)
+                        && !"openbot_delegation".equals(name)) {
                     String transport = switch (server.path("transport").path("type").asText()) {
                         case "stdio" -> "command=\"false\"";
                         case "streamable_http" -> "url=\"http://127.0.0.1:1\"";
@@ -291,6 +297,7 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                     case "openbot_memory" -> request.memoryTool();
                     case "openbot_skills" -> request.skillsTool();
                     case "openbot_schedules" -> request.schedulesTool();
+                    case "openbot_delegation" -> request.delegationTool();
                     default -> null;
                 };
                 if (allowed == null || !allowed.getUrl().equals(server.getValue().path("url").asText())
@@ -303,7 +310,7 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
         private JsonNode openThread() throws Exception {
             Map<String, Object> params = new LinkedHashMap<>();
             params.put("cwd", request.workspace().toString());
-            params.put("model", request.bot().getAiModel());
+            params.put("model", request.modelId());
             String instructions = BotPromptAssembler.developerInstructions(request.bot());
             if (shellDisabled) {
                 instructions += "\nCodex shell tools are unavailable for this turn because inherited command rules can"
@@ -334,6 +341,14 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                         + " Call automation_info before changing an existing automation and to get its id."
                         + " Report the trigger, timezone, first run or endpoint after creating it. Use delete only"
                         + " when the user explicitly asks to remove it; use disable when they ask to pause it.";
+            }
+            if (request.delegationTool() != null) {
+                instructions += "\nYou are the user's designated coordinator. When the user explicitly asks to"
+                        + " assign work to another Bot, first call list_teammates to select the right Bot by ID,"
+                        + " then call delegate_task for one Bot or delegate_tasks once for up to four independent"
+                        + " jobs. Pass only the task, necessary context and explicitly relevant user attachments."
+                        + " An accepted receipt means the work is queued, not finished. Acknowledge the assignment"
+                        + " and finish this turn promptly. OpenBot will start a follow-up in this conversation with the results.";
             }
             if (request.unattended()) {
                 instructions += "\nThis turn was started by an automation and has no person actively watching the"
@@ -370,6 +385,9 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
             int id = nextRequestId.getAndIncrement();
             CompletableFuture<JsonNode> result = new CompletableFuture<>();
             pending.put(id, result);
+            if ("turn/start".equals(method)) {
+                usageStartRequestId = id;
+            }
             try {
                 send(Map.of(
                         "jsonrpc", "2.0",
@@ -453,7 +471,8 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
         }
 
         private void handleResponse(JsonNode message) {
-            CompletableFuture<JsonNode> waiting = pending.remove(message.path("id").asInt());
+            int id = message.path("id").asInt();
+            CompletableFuture<JsonNode> waiting = pending.remove(id);
             if (waiting == null) {
                 return;
             }
@@ -461,7 +480,11 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                 String error = message.path("error").path("message").asText("Codex 请求失败");
                 waiting.completeExceptionally(new IllegalStateException(error));
             } else {
-                waiting.complete(message.path("result"));
+                JsonNode result = message.path("result");
+                if (id == usageStartRequestId) {
+                    activeUsageTurnId = result.path("turn").path("id").asText(null);
+                }
+                waiting.complete(result);
             }
         }
 
@@ -635,31 +658,42 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
         }
 
         private void reportUsage(JsonNode params) {
+            String reportedThreadId = params.path("threadId").asText(null);
+            if (reportedThreadId != null && codexThreadId != null && !reportedThreadId.equals(codexThreadId)) {
+                return;
+            }
             JsonNode total = params.path("tokenUsage").path("total");
             if (!total.isObject()) {
+                return;
+            }
+            String reportedTurnId = params.path("turnId").asText(null);
+            if (activeUsageTurnId != null && reportedTurnId != null && !activeUsageTurnId.equals(reportedTurnId)) {
                 return;
             }
             long input = Math.max(0, total.path("inputTokens").asLong(0));
             long output = Math.max(0, total.path("outputTokens").asLong(0));
             long cached = Math.max(0, total.path("cachedInputTokens").asLong(0));
-            if (codexTurnId == null || nativeCompleted) {
-                usageBaselineSet = true;
-                usageInputBaseline = input;
-                usageOutputBaseline = output;
-                usageCachedInputBaseline = cached;
+            long inputDelta = usageDelta(input, lastInputTokens);
+            long outputDelta = usageDelta(output, lastOutputTokens);
+            long cachedDelta = usageDelta(cached, lastCachedInputTokens);
+            lastInputTokens = input;
+            lastOutputTokens = output;
+            lastCachedInputTokens = cached;
+            if (activeUsageTurnId == null) {
                 return;
             }
-            if (!usageBaselineSet) {
-                usageBaselineSet = true;
-                usageInputBaseline = 0;
-                usageOutputBaseline = 0;
-                usageCachedInputBaseline = 0;
-            }
+            turnInputTokens += inputDelta;
+            turnOutputTokens += outputDelta;
+            turnCachedInputTokens += cachedDelta;
             observer.usageUpdated(Map.of(
-                    "inputTokens", Math.max(0, input - usageInputBaseline),
-                    "outputTokens", Math.max(0, output - usageOutputBaseline),
-                    "cachedInputTokens", Math.max(0, cached - usageCachedInputBaseline)
+                    "inputTokens", turnInputTokens,
+                    "outputTokens", turnOutputTokens,
+                    "cachedInputTokens", turnCachedInputTokens
             ));
+        }
+
+        private long usageDelta(long current, long previous) {
+            return current >= previous ? current - previous : current;
         }
 
         private void toolStarted(JsonNode item) {
@@ -720,6 +754,7 @@ public class CodexAgentTurnRunner implements AgentTurnRunner {
                     return;
                 }
                 nativeCompleted = true;
+                activeUsageTurnId = null;
                 codexTurnId = null;
                 clearTimeout();
                 continueAfterAsyncQuestion();

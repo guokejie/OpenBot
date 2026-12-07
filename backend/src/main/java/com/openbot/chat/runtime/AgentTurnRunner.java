@@ -16,6 +16,10 @@ public interface AgentTurnRunner {
 
         BotRecord bot();
 
+        default String modelId() {
+            return bot().getAiModel();
+        }
+
         String nativeSessionId();
 
         Path workspace();
@@ -35,6 +39,10 @@ public interface AgentTurnRunner {
         }
 
         default McpServerMount schedulesTool() {
+            return null;
+        }
+
+        default McpServerMount delegationTool() {
             return null;
         }
 

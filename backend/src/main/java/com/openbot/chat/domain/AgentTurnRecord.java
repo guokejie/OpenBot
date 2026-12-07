@@ -25,12 +25,13 @@ public final class AgentTurnRecord {
     private String workspacePath;
     private String outputPath;
     private boolean unattended;
+    private String delegationSourceTurnId;
 
     public AgentTurnRecord(
             String id, String threadId, String status, String nativeSessionId, String promptText,
             String retryOf, String answerText, String error, long createdAt, long updatedAt
     ) {
         this(id, threadId, status, nativeSessionId, promptText, retryOf, answerText, error,
-                createdAt, updatedAt, null, null, null, false);
+                createdAt, updatedAt, null, null, null, false, null);
     }
 }

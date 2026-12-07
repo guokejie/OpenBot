@@ -20,6 +20,7 @@ public final class BotVo {
     private final String aiProviderId;
     private final String aiModel;
     private final boolean pinned;
+    private final boolean coordinator;
     private final boolean connectedAppsEnabled;
     private final Map<String, String> connectorScopes;
     private final long createdAt;
@@ -36,6 +37,7 @@ public final class BotVo {
                 bot.getAiProviderId(),
                 bot.getAiModel(),
                 bot.isPinned(),
+                bot.isCoordinator(),
                 bot.isConnectedAppsEnabled(),
                 Map.copyOf(bot.getConnectorScopes()),
                 bot.getCreatedAt(),

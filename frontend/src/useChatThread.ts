@@ -82,6 +82,7 @@ export interface ConversationSummary {
   botId: string
   title: string
   workspacePath: string | null
+  modelId: string | null
   archived: boolean
   activeTurnId: string | null
   activeTurnStatus: string | null
@@ -94,6 +95,7 @@ export interface ChatThread {
   botId: string
   title: string
   workspacePath: string | null
+  modelId: string | null
   archived: boolean
   createdAt: number
   updatedAt: number
@@ -121,6 +123,7 @@ function summaryOf(thread: ChatThread): ConversationSummary {
     botId: thread.botId,
     title: thread.title,
     workspacePath: thread.workspacePath,
+    modelId: thread.modelId,
     archived: thread.archived,
     activeTurnId: thread.activeTurn?.id ?? null,
     activeTurnStatus: thread.activeTurn?.status ?? null,
@@ -365,6 +368,23 @@ export function useChatThread(botId: string | undefined) {
     }
   }
 
+  async function setModel(id: string, modelId: string | null) {
+    if (!botId) return
+    const updated = await apiRequest<ChatThread>(
+      `/api/bots/${encodeURIComponent(botId)}/threads/${encodeURIComponent(id)}/model`,
+      'PUT',
+      undefined,
+      JSON.stringify({ modelId }),
+    )
+    if (activeBot.current !== botId) return
+    setConversations((current) => current.map((conversation) =>
+      conversation.id === id ? { ...conversation, modelId: updated.modelId } : conversation,
+    ))
+    if (activeThread.current === id) {
+      setThread((current) => current?.id === id ? { ...current, modelId: updated.modelId } : current)
+    }
+  }
+
   async function remove(id: string) {
     if (!botId) return
     await apiRequest<boolean>(
@@ -442,6 +462,20 @@ export function useChatThread(botId: string | undefined) {
     }
   }
 
+  async function cancelDelegation(turnId: string) {
+    if (!botId || !activeThreadId) return
+    const threadId = activeThreadId
+    try {
+      await apiRequest<void>(
+        `/api/bots/${encodeURIComponent(botId)}/threads/${encodeURIComponent(threadId)}/turns/${encodeURIComponent(turnId)}/delegation/cancel`,
+        'POST',
+      )
+      await loadThread(botId, threadId, false)
+    } catch (cause) {
+      if (activeBot.current === botId && activeThread.current === threadId) setError(errorMessage(cause))
+    }
+  }
+
   async function decideApproval(requestId: string, allow: boolean) {
     if (!botId || !activeThreadId || !activeTurn) return
     try {
@@ -500,12 +534,14 @@ export function useChatThread(botId: string | undefined) {
     select,
     create,
     update,
+    setModel,
     remove,
     reload: async (threadId?: string) => {
       if (botId) await loadConversations(botId, threadId ?? activeThread.current ?? undefined)
     },
     send,
     cancel,
+    cancelDelegation,
     decideApproval,
     answerQuestion,
     retry,

@@ -13,6 +13,7 @@ public final class ChatThreadSummaryVo {
     private final String botId;
     private final String title;
     private final String workspacePath;
+    private final String modelId;
     private final boolean archived;
     private final String activeTurnId;
     private final String activeTurnStatus;
@@ -25,6 +26,7 @@ public final class ChatThreadSummaryVo {
                 summary.getThread().getBotId(),
                 summary.getThread().getTitle(),
                 summary.getThread().getWorkspacePath(),
+                summary.getThread().getModelId(),
                 summary.getThread().isArchived(),
                 summary.getActiveTurn() == null ? null : summary.getActiveTurn().getId(),
                 summary.getActiveTurn() == null ? null : summary.getActiveTurn().getStatus(),

@@ -93,6 +93,7 @@ public class AiProviderService {
     private final Object authLock = new Object();
     private volatile AiProviderListDto cached;
     private volatile Instant cachedAt;
+    private volatile String codexBillingKind;
 
     public AiProviderService(
             AiCliRunner runner,
@@ -127,6 +128,10 @@ public class AiProviderService {
             cachedAt = now;
             return next;
         }
+    }
+
+    public String codexBillingKind() {
+        return codexBillingKind;
     }
 
     public void onProviderReady(Runnable listener) {
@@ -245,11 +250,13 @@ public class AiProviderService {
     private AiProviderDto describeCodex(boolean refreshModels) {
         CommandResult versionResult = runner.run(List.of(codexCli, "--version"), VERSION_TIMEOUT);
         if (!versionResult.isStarted()) {
+            codexBillingKind = null;
             return unavailable("codex", "Codex", "本机没有找到 codex 命令",
                     new ModelCatalog(CODEX_FALLBACK, CODEX_FALLBACK.get(0).getId(), "fallback"));
         }
 
         AuthCheck login = codexLogin();
+        codexBillingKind = login.getBillingKind();
         ModelCatalog catalog = loadModels("codex", refreshModels);
         String version = versionOf(versionResult.getOutput());
         return provider(
@@ -338,7 +345,14 @@ public class AiProviderService {
         String output = clean(result.getOutput());
         if (result.getExitCode() == 0
                 && Pattern.compile("(?im)^(?:logged in|api key configured)\\b").matcher(output).find()) {
-            return new AuthCheck(true, null);
+            String billingKind = null;
+            if (Pattern.compile("(?im)^logged in using ChatGPT\\b").matcher(output).find()) {
+                billingKind = "subscription";
+            } else if (Pattern.compile("(?im)^(?:logged in using an API key|api key configured)\\b")
+                    .matcher(output).find()) {
+                billingKind = "metered";
+            }
+            return new AuthCheck(true, null, billingKind);
         }
         if (Pattern.compile("(?im)^(?:not logged in|error checking login status)\\b").matcher(output).find()) {
             return new AuthCheck(false, "尚未登录 Codex");
@@ -683,6 +697,11 @@ public class AiProviderService {
 
         private final Boolean authenticated;
         private final String reason;
+        private final String billingKind;
+
+        private AuthCheck(Boolean authenticated, String reason) {
+            this(authenticated, reason, null);
+        }
     }
 
     @Getter

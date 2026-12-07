@@ -28,7 +28,7 @@ import org.springframework.stereotype.Repository;
 public class AgentTurnRepository {
 
     private static final String TURN_COLUMNS = "id, thread_id, status, native_session_id, prompt_text, retry_of, "
-            + "answer_text, error, created_at, updated_at, user_message_id, workspace_path, output_path, unattended";
+            + "answer_text, error, created_at, updated_at, user_message_id, workspace_path, output_path, unattended, delegation_source_turn_id";
     private static final TypeReference<Map<String, Object>> EVENT_DATA = new TypeReference<>() {
     };
     private static final String SCHEMA = """
@@ -43,6 +43,7 @@ public class AgentTurnRepository {
               workspace_path TEXT,
               output_path TEXT,
               unattended INTEGER NOT NULL DEFAULT 0,
+              delegation_source_turn_id TEXT,
               answer_text TEXT NOT NULL DEFAULT '',
               error TEXT,
               created_at INTEGER NOT NULL,
@@ -99,21 +100,25 @@ public class AgentTurnRepository {
             List<ChatFile> files, String retryOf, boolean recordUserMessage
     ) {
         return create(id, threadId, nativeSessionId, now, prompt, files, retryOf,
-                recordUserMessage, null, null, false);
+                recordUserMessage, null, null, false, null, null);
     }
 
     public AgentTurnRecord create(
             String id, String threadId, String nativeSessionId, long now, String prompt,
             List<ChatFile> files, String retryOf, boolean recordUserMessage,
-            String userMessageId, String workspacePath, boolean unattended
+            String userMessageId, String workspacePath, boolean unattended, String delegationSourceTurnId,
+            TurnClaim claim
     ) {
         AgentTurnRecord turn = new AgentTurnRecord(
                 id, threadId, "running", nativeSessionId, prompt == null ? "" : prompt, retryOf,
-                "", null, now, now, userMessageId, workspacePath, null, unattended
+                "", null, now, now, userMessageId, workspacePath, null, unattended, delegationSourceTurnId
         );
         try (Connection connection = open()) {
             connection.setAutoCommit(false);
             try {
+                if (claim != null) {
+                    claim.claim(connection, id);
+                }
                 insertTurn(connection, turn);
                 if (recordUserMessage && prompt != null) {
                     turn.setUserMessageId(ChatRepository.insertMessage(connection, threadId, "user", prompt, files).getId());
@@ -124,7 +129,7 @@ public class AgentTurnRepository {
                         link.executeUpdate();
                     }
                 }
-                if (retryOf != null) {
+                if (retryOf != null && claim == null) {
                     try (PreparedStatement reset = connection.prepareStatement(
                             "UPDATE bot_threads SET native_session_id = NULL WHERE id = ?")) {
                         reset.setString(1, threadId);
@@ -147,7 +152,7 @@ public class AgentTurnRepository {
 
     private void insertTurn(Connection connection, AgentTurnRecord turn) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO agent_turns(" + TURN_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO agent_turns(" + TURN_COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             statement.setString(1, turn.getId());
             statement.setString(2, turn.getThreadId());
             statement.setString(3, turn.getStatus());
@@ -162,6 +167,7 @@ public class AgentTurnRepository {
             statement.setString(12, turn.getWorkspacePath());
             statement.setString(13, turn.getOutputPath());
             statement.setBoolean(14, turn.isUnattended());
+            statement.setString(15, turn.getDelegationSourceTurnId());
             statement.executeUpdate();
         }
     }
@@ -253,13 +259,33 @@ public class AgentTurnRepository {
                 statement.setString(5, turn.getId());
                 boolean changed = statement.executeUpdate() == 1;
                 if (changed && (answer != null && !answer.isBlank() || !files.isEmpty())) {
-                    ChatRepository.insertMessage(connection, turn.getThreadId(), "assistant", answer, files);
+                    String messageId = ChatRepository.insertMessage(
+                            connection, turn.getThreadId(), "assistant", answer, files).getId();
+                    try (PreparedStatement link = connection.prepareStatement(
+                            "UPDATE agent_turns SET assistant_message_id = ? WHERE id = ?")) {
+                        link.setString(1, messageId);
+                        link.setString(2, turn.getId());
+                        link.executeUpdate();
+                    }
                 }
                 connection.commit();
                 return changed;
             } catch (SQLException | RuntimeException exception) {
                 connection.rollback();
                 throw exception;
+            }
+        } catch (SQLException exception) {
+            throw databaseFailure(exception);
+        }
+    }
+
+    public String assistantMessageId(String turnId) {
+        try (Connection connection = open();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT assistant_message_id FROM agent_turns WHERE id = ?")) {
+            statement.setString(1, turnId);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next() ? row.getString(1) : null;
             }
         } catch (SQLException exception) {
             throw databaseFailure(exception);
@@ -329,7 +355,7 @@ public class AgentTurnRepository {
         String sql = """
                 SELECT e.id, e.turn_id, e.thread_id, e.type, e.data, e.created_at
                 FROM agent_events e JOIN agent_turns t ON t.id = e.turn_id
-                WHERE e.thread_id = ? AND e.type IN ('tool.started', 'tool.completed')
+                WHERE e.thread_id = ? AND e.type IN ('tool.started', 'tool.completed', 'delegation.started')
                   AND (t.id = ? OR t.user_message_id = ?)
                 ORDER BY e.id
                 """;
@@ -365,7 +391,7 @@ public class AgentTurnRepository {
 
     private List<AgentEventRecord> events(String threadId, long after, String condition) {
         String sql = "SELECT id, turn_id, thread_id, type, data, created_at FROM agent_events "
-                + "WHERE thread_id = ? AND " + condition + " ORDER BY created_at, id";
+                + "WHERE thread_id = ? AND " + condition + " ORDER BY id";
         try (Connection connection = open();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, threadId);
@@ -396,7 +422,7 @@ public class AgentTurnRepository {
 
     private void initialize() throws SQLException {
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
-            for (String sql : SCHEMA.split(";")) {
+            for (String sql : (SCHEMA + DelegationRepository.SCHEMA).split(";")) {
                 if (!sql.isBlank()) {
                     statement.execute(sql);
                 }
@@ -407,6 +433,9 @@ public class AgentTurnRepository {
             ensureColumn(connection, "agent_turns", "workspace_path", "TEXT");
             ensureColumn(connection, "agent_turns", "output_path", "TEXT");
             ensureColumn(connection, "agent_turns", "unattended", "INTEGER NOT NULL DEFAULT 0");
+            ensureColumn(connection, "agent_turns", "delegation_source_turn_id", "TEXT");
+            ensureColumn(connection, "agent_turns", "assistant_message_id", "TEXT");
+            UsageRepository.initialize(connection);
             settleInterruptedTurns(connection);
         }
     }
@@ -450,7 +479,8 @@ public class AgentTurnRepository {
                 row.getString("user_message_id"),
                 row.getString("workspace_path"),
                 row.getString("output_path"),
-                row.getBoolean("unattended")
+                row.getBoolean("unattended"),
+                row.getString("delegation_source_turn_id")
         );
     }
 
@@ -497,5 +527,9 @@ public class AgentTurnRepository {
                 ChatException.Reason.INTERNAL,
                 "无法访问 OpenBot Turn 数据：" + exception.getMessage()
         );
+    }
+    @FunctionalInterface
+    public interface TurnClaim {
+        void claim(Connection connection, String turnId) throws SQLException;
     }
 }

@@ -42,6 +42,7 @@ public final class BotRecord {
     @Size(max = 100, message = "AI 模型 ID 过长")
     private String aiModel;
     private boolean pinned;
+    private boolean coordinator;
     private boolean connectedAppsEnabled;
 
     @NotNull(message = "连接器权限不能为 null")
